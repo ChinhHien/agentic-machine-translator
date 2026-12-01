@@ -103,7 +103,7 @@ def parse_markdown(
     raw = unicodedata.normalize("NFC", raw_text)
     text, code_map = shield_code_blocks(raw)
 
-    md = MarkdownIt("commonmark").enable("table")
+    md = MarkdownIt("commonmark", {"html": False}).enable("table")
     tokens = md.parse(text)
 
     blocks: list[Block] = []

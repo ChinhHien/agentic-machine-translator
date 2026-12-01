@@ -74,6 +74,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any
 
@@ -82,6 +83,21 @@ from loguru import logger
 from polyglot_lc import emphasis, typography
 from polyglot_lc.ingest.md import markdown_table, parse_markdown
 from polyglot_lc.ingest.model import Document
+from polyglot_lc.ingest.pdf_page import (
+    LayoutLine,
+    OutlineEntry,
+    PageLayout,
+    build_page_layouts,
+    display_offset,
+    order_page_lines,
+    order_rotated_lines,
+    read_outline,
+)
+from polyglot_lc.ingest.pdf_tables import (
+    TableCandidate,
+    detect_table_candidates,
+    group_table_parts,
+)
 
 #: Font-name fragments that mean "monospace" (TeX's CMTT plus common PDF fonts).
 _MONO_MARKERS = ("CMTT", "Courier", "Mono", "Consolas", "Menlo", "Typewriter")
@@ -200,7 +216,9 @@ _BULLET_CHAR = "•"
 #: headings as ``(\x01R)`` and ``(\x01F)`` and the values as ``70\x01F``, the
 #: byte standing for the ``°``; nothing else in this PDF puts one in front of a
 #: unit letter, so this is a narrow recovery rather than a guess.
-_DEGREE_RE = re.compile(f"[{_CONTROL_SYMBOLS}]\\s*(?=[FRCK](?:\\b|\\)))|(?<=\\()[{_CONTROL_SYMBOLS}]+(?=[FRCK])")
+_DEGREE_RE = re.compile(
+    f"[{_CONTROL_SYMBOLS}]\\s*(?=[FRCK](?:\\b|\\)))|(?<=\\()[{_CONTROL_SYMBOLS}]+(?=[FRCK])"
+)
 
 #: Leading CMTT advance is 0.525 em; code indentation is restored from x-offset.
 _MONO_ADVANCE = 0.525
@@ -527,6 +545,34 @@ def line_spans(chars: Iterable[dict[str, Any]]) -> list[tuple[str, bool, bool]]:
     return [(normalize_glyphs(text), bold, italic) for text, bold, italic in runs]
 
 
+def line_span_records(chars: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    ordered = sorted(chars, key=lambda char: char["x0"])
+    runs = line_spans(ordered)
+    groups: list[tuple[tuple[bool, bool], list[dict[str, Any]]]] = []
+    for char in ordered:
+        style = _font_style(_font_of(char))
+        if groups and groups[-1][0] == style:
+            groups[-1][1].append(char)
+        else:
+            groups.append((style, [char]))
+    if len(groups) != len(runs):
+        return []
+    return [
+        {
+            "text": text,
+            "bold": bold,
+            "italic": italic,
+            "bbox": (
+                min(float(char["x0"]) for char in group),
+                min(float(char["top"]) for char in group),
+                max(float(char["x1"]) for char in group),
+                max(float(char["bottom"]) for char in group),
+            ),
+        }
+        for (text, bold, italic), (_style, group) in zip(runs, groups, strict=True)
+    ]
+
+
 def _join_wrapped_runs(
     parts: list[list[tuple[str, bool, bool]]],
 ) -> list[tuple[str, bool, bool]]:
@@ -646,8 +692,11 @@ class _RawLine:
     __slots__ = (
         "bold",
         "bottom",
+        "cell_spans",
         "cells",
         "color",
+        "columns",
+        "direction",
         "font",
         "italic",
         "kind",
@@ -656,6 +705,9 @@ class _RawLine:
         "page",
         "size",
         "spans",
+        "table_continued",
+        "table_id",
+        "table_part",
         "text",
         "top",
         "x0",
@@ -680,6 +732,12 @@ class _RawLine:
         color: tuple[float, ...] | None = None,
         cells: list[list[list | None]] | None = None,
         spans: list[tuple[str, bool, bool]] | None = None,
+        table_id: str = "",
+        table_part: int = 0,
+        table_continued: bool = False,
+        cell_spans: list[list[tuple[int, int]]] | None = None,
+        direction: int = 0,
+        columns: int = 1,
     ) -> None:
         self.page = page
         self.top = top
@@ -707,6 +765,12 @@ class _RawLine:
         #: which is what the rebuilt page prints a translation in when the block
         #: carries no emphasis at all.
         self.spans: list[tuple[str, bool, bool]] = spans or []
+        self.table_id = table_id
+        self.table_part = table_part
+        self.table_continued = table_continued
+        self.cell_spans: list[list[tuple[int, int]]] = cell_spans or []
+        self.direction = direction
+        self.columns = columns
 
 
 #: (page, x0, top, x1, bottom) in PDF points, origin at the top-left corner.
@@ -724,8 +788,11 @@ class _Unit:
 
     __slots__ = (
         "bold",
+        "cell_spans",
         "cells",
         "color",
+        "columns",
+        "direction",
         "font",
         "italic",
         "kind",
@@ -733,6 +800,9 @@ class _Unit:
         "markers",
         "rects",
         "size",
+        "table_continued",
+        "table_id",
+        "table_part",
         "text",
     )
 
@@ -753,14 +823,28 @@ class _Unit:
         self.markers: list[str] = []
         #: A table's cells (box, inset, size, alignment, weight), row by row.
         self.cells: list[list[list | None]] = []
+        self.table_id = ""
+        self.table_part = 0
+        self.table_continued = False
+        self.cell_spans: list[list[tuple[int, int]]] = []
+        self.direction = 0
+        self.columns = 1
 
     def take(self, lines: Iterable[_RawLine]) -> None:
         """Record the source lines that produced this unit."""
         for line in lines:
+            if not self.rects:
+                self.direction = line.direction
             self.rects.append((line.page, line.x0, line.top, line.x1, line.bottom))
             self.size = max(self.size, line.size)
             if line.cells:
                 self.cells = line.cells
+                self.table_id = line.table_id
+                self.table_part = line.table_part
+                self.table_continued = line.table_continued
+                self.cell_spans = line.cell_spans
+                self.direction = line.direction
+            self.columns = max(self.columns, line.columns)
             if not self.font and line.font:
                 self.font, self.bold, self.italic, self.color = (
                     line.font,
@@ -928,9 +1012,7 @@ def _classify(
     # it has no page number to prove it (e.g. "A GUIDE TO WRITING" or a
     # changelog footer whose only variation is the folio). This must run before
     # the oversized check, or every copy becomes a section heading.
-    if _furniture_key(text) in repeated_furniture and (
-        top < header_band or top >= footer_band
-    ):
+    if _furniture_key(text) in repeated_furniture and (top < header_band or top >= footer_band):
         return raw("header", 0, text, 0.0, 0.0)
 
     # Oversized first: the first line of a page is often a section title, and
@@ -983,6 +1065,50 @@ def _classify(
     return raw(kind, 0, text, x0, size, x1, bottom, spans=spans)
 
 
+def _heading_key(text: str) -> str:
+    text = unicodedata.normalize("NFC", text)
+    text = re.sub(r"(?:\.\s*){3,}", " ", text)
+    text = re.sub(r"^\s*(?:\d+(?:\.\d+)*\.?)\s+", "", text)
+    text = re.sub(
+        r"^\s*(?:chapter|part)\s+(?:\d+(?:\.\d+)*|[ivxlcdm]+)[.:]?\s+",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(text.split()).casefold()
+
+
+def assign_heading_levels(
+    classified: list[tuple[int, _RawLine]], outline: list[OutlineEntry]
+) -> None:
+    """Use bookmarks as anchors, then rank unmatched heading sizes relatively."""
+    candidates = [(page, line) for page, line in classified if line.kind in {"heading", "numbered"}]
+    matched: set[int] = set()
+    for entry in outline:
+        title = _heading_key(entry.title)
+        if not title:
+            continue
+        choices = []
+        for index, (page, line) in enumerate(candidates):
+            if index in matched or abs(page - entry.page) > 1:
+                continue
+            ratio = SequenceMatcher(None, title, _heading_key(line.text), autojunk=False).ratio()
+            if ratio >= 0.82:
+                choices.append((ratio, line.kind == "heading", index, line))
+        if choices:
+            _ratio, _heading, index, line = max(choices, key=lambda choice: choice[:2])
+            line.kind = "heading"
+            line.level = min(max(entry.level, 1), 6)
+            matched.add(index)
+    sizes = sorted(
+        {line.size for _page, line in candidates if line.kind == "heading"}, reverse=True
+    )
+    levels = {size: min(index + 1, 6) for index, size in enumerate(sizes)}
+    for index, (_page, line) in enumerate(candidates):
+        if line.kind == "heading" and index not in matched:
+            line.level = levels[line.size]
+
+
 def _resolve_mono_runs(lines: list[_RawLine]) -> None:
     """Turn a monospace line embedded in a monospace run into code.
 
@@ -1007,6 +1133,8 @@ def _text_lines(page: Any) -> list[dict[str, Any]]:
 def _font_thresholds(
     pages: list[Any],
     lines_by_page: list[list[dict[str, Any]]] | None = None,
+    *,
+    short_document_ok: bool = True,
 ) -> tuple[float, float, float]:
     """``(heading_min, h1_min, body)`` from the document's own font sizes.
 
@@ -1029,7 +1157,7 @@ def _font_thresholds(
             if not chars:
                 continue
             sizes[_dominant_char_size(chars)] += 1
-    if sum(sizes.values()) < _MIN_SIZE_SAMPLE or len(sizes) < 2:
+    if len(sizes) < 2 or (not short_document_ok and sum(sizes.values()) < _MIN_SIZE_SAMPLE):
         return _HEADING_SIZE, _H1_SIZE, 0.0
     body = sizes.most_common(1)[0][0]
     heading_min = body + _HEADING_STEP
@@ -1109,11 +1237,9 @@ def _table_boxes(table: Any, nrows: int, ncols: int) -> list[list[Cell | None]]:
 def _table_grid(table: Any) -> tuple[list[list[str]], list[list[Cell | None]]] | None:
     """Normalised cell matrix of *table* plus the source box of every cell.
 
-    pdfplumber reports a merged cell's text in *every* column it spans, so
-    adjacent columns are merged when they never disagree (equal, or one of them
-    empty). That turns an 11-column reading of a 6-column license matrix back
-    into one column per license. The same merges are applied to the cell boxes,
-    so index ``[i][j]`` of the text and of the boxes always mean the same cell.
+    pdfplumber reports a merged cell's text in every column it spans. A merge is
+    accepted only when the adjacent cells have no independent boxes; equal values
+    in separate boxes remain separate columns.
     """
     try:
         raw = table.extract()
@@ -1127,19 +1253,22 @@ def _table_grid(table: Any) -> tuple[list[list[str]], list[list[Cell | None]]] |
     rows = [row + [""] * (width - len(row)) for row in rows]
     boxes = _table_boxes(table, len(rows), width)
 
-    kept: list[int] = [0]
-    for col in range(1, width):
-        prev = kept[-1]
-        if all(r[prev] == r[col] or not r[prev] or not r[col] for r in rows):
-            for r in rows:
-                if not r[prev]:
-                    r[prev] = r[col]
-            for index in range(len(boxes)):
-                boxes[index][prev] = _union_box(boxes[index][prev], boxes[index][col])
-        else:
-            kept.append(col)
-    rows = [[r[c] for c in kept] for r in rows]
-    boxes = [[row[c] for c in kept] for row in boxes]
+    from polyglot_lc.ingest.pdf_tables import infer_cell_spans
+
+    spans = infer_cell_spans(rows, boxes)
+    for r, row in enumerate(spans):
+        for c, (rowspan, colspan) in enumerate(row):
+            if not rowspan or not colspan or (rowspan == 1 and colspan == 1):
+                continue
+            merged = boxes[r][c]
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    if dr or dc:
+                        rows[r + dr][c + dc] = ""
+                        boxes[r + dr][c + dc] = None
+                    else:
+                        merged = _union_box(merged, boxes[r + dr][c + dc])
+            boxes[r][c] = merged
     # A row with no text at all is not part of the table; its boxes go with it,
     # so the two matrices stay index-aligned.
     kept_rows = [(row, box) for row, box in zip(rows, boxes, strict=True) if any(row)]
@@ -1361,6 +1490,32 @@ def _line_spacing(lines: list[_RawLine]) -> float:
     return statistics.median(repeated)
 
 
+def _line_progression(line: _RawLine) -> float:
+    center_x = (line.x0 + line.x1) / 2
+    center_y = (line.top + line.bottom) / 2
+    if line.direction == 90:
+        return center_x
+    if line.direction == 180:
+        return -center_y
+    if line.direction == 270:
+        return -center_x
+    return line.top
+
+
+def _line_cross_axis(line: _RawLine) -> float:
+    if line.direction == 180:
+        return line.x1
+    if line.direction in {90, 270}:
+        return line.top
+    return line.x0
+
+
+def _line_length(line: _RawLine) -> float:
+    if line.direction in {90, 270}:
+        return line.bottom - line.top
+    return line.x1 - line.x0
+
+
 def _gap_deltas(content: list[_RawLine], size: float | None) -> list[float]:
     """Sorted gaps between consecutive lines, optionally only *size* ones.
 
@@ -1368,12 +1523,16 @@ def _gap_deltas(content: list[_RawLine], size: float | None) -> list[float]:
     caption is not counted as part of the body rhythm. ``None`` asks for every
     gap: the fallback for a page with too few body-sized lines to measure.
     """
-    return sorted(
-        b.top - a.top
-        for a, b in itertools.pairwise(content)
-        if 0 < b.top - a.top < 60
-        and (size is None or (round(a.size, 1) == size and round(b.size, 1) == size))
-    )
+    deltas = []
+    for first, second in itertools.pairwise(content):
+        if first.direction != second.direction:
+            continue
+        delta = _line_progression(second) - _line_progression(first)
+        if 0 < delta < 60 and (
+            size is None or (round(first.size, 1) == size and round(second.size, 1) == size)
+        ):
+            deltas.append(delta)
+    return sorted(deltas)
 
 
 def _gap_runs(deltas: list[float]) -> list[list[float]]:
@@ -1413,7 +1572,7 @@ def _mark_labels(classified: list[tuple[int, _RawLine]], body_size: float) -> No
     """
     for _page_no, group in itertools.groupby(classified, key=lambda item: item[0]):
         lines = [ln for _, ln in group]
-        column = max((ln.x1 - ln.x0 for ln in lines if ln.kind != "table"), default=0.0)
+        column = max((_line_length(ln) for ln in lines if ln.kind != "table"), default=0.0)
         page_body = body_size or _dominant_size(lines)
         if column <= 0 or page_body <= 0:
             continue
@@ -1423,7 +1582,7 @@ def _mark_labels(classified: list[tuple[int, _RawLine]], body_size: float) -> No
             small = ln.kind in {"body", "bullet", "numbered"} and (
                 page_body - ln.size >= _LABEL_SIZE_STEP
             )
-            narrow = ln.x1 - ln.x0 <= column * _LABEL_WIDTH_SHARE
+            narrow = _line_length(ln) <= column * _LABEL_WIDTH_SHARE
             ln.label = small and narrow and not (wrapped or _reads_on(previous, ln.text))
             previous = ln.text.rstrip()
             wrapped = bool(previous) and small and not narrow and previous[-1] not in _SENTENCE_END
@@ -1459,10 +1618,27 @@ def _is_new_block(prev: _RawLine | None, cur: _RawLine, spacing: float) -> bool:
         # what a wrapped continuation never carries.
         return True
     if prev.page != cur.page:
-        return not _reads_on(prev.text, cur.text)
+        return not _continues_across_pages(prev, cur)
+    if prev.kind == cur.kind == "body":
+        size = max(prev.size, cur.size, 1.0)
+        if prev.direction != cur.direction:
+            return True
+        if _line_cross_axis(cur) - _line_cross_axis(prev) >= size / 2:
+            return True
+        previous = prev.text.rstrip()
+        previous_width = _line_length(prev)
+        current_width = _line_length(cur)
+        if (
+            previous_width > 0
+            and current_width > previous_width / 0.7
+            and previous[-1:] not in {"-", "–", "—", ",", ";", ":"}
+        ):
+            return True
+        if abs(prev.size - cur.size) > 1.0:
+            return True
     if spacing <= 0:
         return False
-    return (cur.top - prev.top) > _PARAGRAPH_GAP * spacing
+    return _line_progression(cur) - _line_progression(prev) > _PARAGRAPH_GAP * spacing
 
 
 def _leading_label(line: _RawLine) -> str:
@@ -1509,6 +1685,23 @@ def _reads_on(prev_text: str, cur_text: str) -> bool:
         return False
     head = (cur_text or "").lstrip()[:1]
     return bool(head) and head.islower()
+
+
+def _continues_across_pages(prev: _RawLine, cur: _RawLine) -> bool:
+    """Continue an unfinished body sentence without requiring a lowercase start."""
+    if prev.kind != "body" or cur.kind != "body":
+        return False
+    previous = prev.text.rstrip()
+    following = cur.text.lstrip()
+    if not previous or not following or previous[-1] in ".!?…":
+        return False
+    if previous[-1] in ",;:" or following[:1].islower():
+        return True
+    return (
+        prev.font == cur.font
+        and abs(prev.size - cur.size) <= 0.5
+        and abs(_line_cross_axis(prev) - _line_cross_axis(cur)) <= max(2.0, prev.size * 0.25)
+    )
 
 
 def _join_wrapped(parts: list[str]) -> str:
@@ -1619,7 +1812,303 @@ def _repeated_furniture(
     )
 
 
-def _build_units(pages: list[Any]) -> list[_Unit]:
+def _layout_font_thresholds(layouts: list[PageLayout]) -> tuple[float, float, float]:
+    sizes: Counter[float] = Counter()
+    for layout in layouts:
+        for line in layout.lines:
+            if line.text:
+                sizes[round(line.size, 1)] += len(line.text)
+    if len(sizes) < 2:
+        return _HEADING_SIZE, _H1_SIZE, 0.0
+    body = sizes.most_common(1)[0][0]
+    heading_min = body + _HEADING_STEP
+    return heading_min, max(body * 1.9, heading_min + 4.0), body
+
+
+def _classify_layout_line(
+    page_no: int,
+    line: LayoutLine,
+    *,
+    header_band: float,
+    footer_band: float,
+    heading_min: float,
+    h1_min: float,
+    folio: int | None,
+    repeated_furniture: frozenset[str],
+    columns: int = 1,
+) -> _RawLine | None:
+    text = normalize_glyphs(line.text).strip()
+    if not text:
+        return None
+
+    def raw(kind: str, level: int = 0, *, content: bool = False) -> _RawLine:
+        return _RawLine(
+            page_no,
+            line.top,
+            kind,
+            level,
+            text,
+            line.x0 if content else 0.0,
+            line.size if content else 0.0,
+            line.x1 if content else 0.0,
+            line.bottom if content else 0.0,
+            font=line.font,
+            bold=line.bold,
+            italic=line.italic,
+            color=line.color,
+            spans=[
+                (span.get("text", ""), bool(span.get("bold")), bool(span.get("italic")))
+                for span in line.spans
+            ]
+            or [(text, line.bold, line.italic)],
+            direction=line.direction,
+            columns=columns,
+        )
+
+    if _furniture_key(text) in repeated_furniture and (
+        line.top < header_band or line.top >= footer_band
+    ):
+        return raw("header")
+    stripped = text.lstrip()
+    if _TOC_LINE_RE.search(stripped):
+        list_kind = "toc"
+    elif _starts_with_bullet(stripped):
+        list_kind = "bullet"
+    elif _number_marker(stripped):
+        list_kind = "numbered"
+    else:
+        list_kind = "body"
+    if line.size >= heading_min and list_kind == "body":
+        return raw("heading", 1 if line.size >= h1_min else 2, content=True)
+    if (
+        line.top < header_band
+        and not _starts_with_bullet(text)
+        and _looks_like_running_head(text, folio=folio)
+    ):
+        return raw("header")
+    if line.top >= footer_band and _page_num_only(text) is not None:
+        return raw("footer")
+    if _is_mono(line.font):
+        kind = "code" if looks_like_code(text) else "mono"
+        return raw(kind, content=True)
+    return raw(list_kind, content=True)
+
+
+def _layout_repeated_furniture(layouts: list[PageLayout]) -> frozenset[str]:
+    if len(layouts) < 3:
+        return frozenset()
+    seen: dict[str, set[int]] = {}
+    for page_no, layout in enumerate(layouts):
+        header = layout.height * _HEADER_BAND_RATIO
+        footer = layout.height * (1.0 - _FOOTER_BAND_RATIO)
+        for line in layout.lines:
+            if header <= line.top < footer:
+                continue
+            text = normalize_glyphs(line.text).strip()
+            if text:
+                seen.setdefault(_furniture_key(text), set()).add(page_no)
+    return frozenset(
+        key
+        for key, page_numbers in seen.items()
+        if len(page_numbers) >= 3 and len(page_numbers) >= len(layouts) * 0.5
+    )
+
+
+def _layout_folio_offset(layouts: list[PageLayout]) -> int | None:
+    offsets: Counter[int] = Counter()
+    for index, layout in enumerate(layouts):
+        header = layout.height * _HEADER_BAND_RATIO
+        footer = layout.height * (1.0 - _FOOTER_BAND_RATIO)
+        for line in layout.lines:
+            value = _page_num_only(normalize_glyphs(line.text))
+            if value is not None and (line.top < header or line.top >= footer):
+                offsets[value - (index + 1)] += 1
+    if not offsets:
+        return None
+    offset, seen = offsets.most_common(1)[0]
+    return offset if seen >= _MIN_FOLIO_SAMPLE else None
+
+
+def _inside_box(line: LayoutLine, bbox: tuple[float, float, float, float]) -> bool:
+    x0, top, x1, bottom = bbox
+    return (
+        x0 - 1 <= (line.x0 + line.x1) / 2 <= x1 + 1
+        and top - 1 <= (line.top + line.bottom) / 2 <= bottom + 1
+    )
+
+
+def _candidate_rows_boxes(
+    candidate: TableCandidate,
+) -> tuple[list[list[str]], list[list[Cell | None]]]:
+    rows = [list(row) for row in candidate.rows]
+    boxes = [list(row) for row in candidate.boxes]
+    for r, row in enumerate(candidate.spans):
+        for c, (rowspan, colspan) in enumerate(row):
+            if rowspan <= 1 and colspan <= 1:
+                continue
+            anchor = boxes[r][c]
+            if anchor is None:
+                continue
+            x0, top, x1, bottom = anchor
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    if dr or dc:
+                        rows[r + dr][c + dc] = ""
+                        covered = boxes[r + dr][c + dc]
+                        if covered is not None:
+                            x0, top = min(x0, covered[0]), min(top, covered[1])
+                            x1, bottom = max(x1, covered[2]), max(bottom, covered[3])
+                        boxes[r + dr][c + dc] = None
+            boxes[r][c] = (x0, top, x1, bottom)
+    return rows, boxes
+
+
+def _candidate_layout_line(candidate: TableCandidate) -> LayoutLine:
+    x0, top, x1, bottom = candidate.bbox
+    return LayoutLine(
+        page=candidate.page,
+        x0=x0,
+        top=top,
+        x1=x1,
+        bottom=bottom,
+        text="",
+        size=10.0,
+        font="",
+        bold=False,
+        italic=False,
+        direction=candidate.direction,
+    )
+
+
+def _candidate_raw_line(
+    candidate: TableCandidate,
+    classified: list[_RawLine],
+    *,
+    table_id: str,
+    table_part: int,
+    table_continued: bool,
+    columns: int,
+) -> _RawLine:
+    x0, top, x1, bottom = candidate.bbox
+    inside = [
+        line
+        for line in classified
+        if line.kind != "table"
+        and x0 - 1 <= (line.x0 + line.x1) / 2 <= x1 + 1
+        and top - 1 <= (line.top + line.bottom) / 2 <= bottom + 1
+    ]
+    rows, boxes = _candidate_rows_boxes(candidate)
+    cells = [[_cell_entry(classified, box) for box in row] for row in boxes]
+    first = inside[0] if inside else None
+    return _RawLine(
+        candidate.page,
+        top,
+        "table",
+        0,
+        markdown_table(rows),
+        x0,
+        max((line.size for line in inside), default=10.0),
+        x1=x1,
+        bottom=bottom,
+        font=first.font if first else "",
+        bold=first.bold if first else False,
+        italic=first.italic if first else False,
+        color=first.color if first else None,
+        cells=cells,
+        table_id=table_id,
+        table_part=table_part,
+        table_continued=table_continued,
+        cell_spans=[list(row) for row in candidate.spans],
+        direction=candidate.direction,
+        columns=columns,
+    )
+
+
+def _build_units_v2(pages: list[Any], fitz_document: Any) -> list[_Unit]:
+    layouts = build_page_layouts(pages, fitz_document)
+    heading_min, h1_min, body_size = _layout_font_thresholds(layouts)
+    repeated_furniture = _layout_repeated_furniture(layouts)
+    offset = _layout_folio_offset(layouts)
+    candidates_by_page = [
+        detect_table_candidates(page, layout) for page, layout in zip(pages, layouts, strict=True)
+    ]
+    group_for_candidate: dict[int, tuple[str, int, bool]] = {}
+    for group in group_table_parts(candidates_by_page):
+        for index, part in enumerate(group.parts):
+            group_for_candidate[id(part)] = (group.table_id, index + 1, index > 0)
+
+    classified: list[tuple[int, _RawLine]] = []
+    for page_no, layout in enumerate(layouts):
+        candidates = candidates_by_page[page_no]
+        header = layout.height * _HEADER_BAND_RATIO
+        footer = layout.height * (1.0 - _FOOTER_BAND_RATIO)
+        raw_by_line = {
+            id(line): raw
+            for line in layout.lines
+            if (
+                raw := _classify_layout_line(
+                    page_no,
+                    line,
+                    header_band=header,
+                    footer_band=footer,
+                    heading_min=heading_min,
+                    h1_min=h1_min,
+                    folio=None if offset is None else offset + page_no + 1,
+                    repeated_furniture=repeated_furniture,
+                )
+            )
+            is not None
+        }
+        page_raw = list(raw_by_line.values())
+        table_items: dict[int, tuple[LayoutLine, _RawLine]] = {}
+        for candidate in candidates:
+            table_id, table_part, continued = group_for_candidate[id(candidate)]
+            synthetic = _candidate_layout_line(candidate)
+            raw = _candidate_raw_line(
+                candidate,
+                page_raw,
+                table_id=table_id,
+                table_part=table_part,
+                table_continued=continued,
+                columns=1,
+            )
+            table_items[id(candidate)] = (synthetic, raw)
+
+        prose = [
+            line for line in layout.lines if not any(_inside_box(line, c.bbox) for c in candidates)
+        ]
+        items = prose + [synthetic for synthetic, _raw in table_items.values()]
+        directions = Counter(line.direction for line in prose)
+        dominant = directions.most_common(1)[0][0] if directions else 0
+        if dominant == 0:
+            ordered, columns = order_page_lines(items)
+        else:
+            ordered = order_rotated_lines(items)
+            columns = 1
+        table_raw_by_synthetic = {id(synthetic): raw for synthetic, raw in table_items.values()}
+        ordered_raw = [
+            table_raw_by_synthetic[id(line)]
+            if id(line) in table_raw_by_synthetic
+            else raw_by_line[id(line)]
+            for line in ordered
+        ]
+        for raw in ordered_raw:
+            raw.columns = columns
+        _resolve_mono_runs(ordered_raw)
+        classified.extend((page_no, raw) for raw in ordered_raw)
+
+    assign_heading_levels(classified, read_outline(fitz_document))
+    return _group_units(classified, body_size)
+
+
+def _build_units(pages: list[Any], *, fitz_document: Any | None = None) -> list[_Unit]:
+    """Group pages into Markdown units, using layout v2 when PyMuPDF is available."""
+    if fitz_document is not None:
+        return _build_units_v2(pages, fitz_document)
+    return _build_units_legacy(pages)
+
+
+def _build_units_legacy(pages: list[Any]) -> list[_Unit]:
     """Group every page into Markdown units, keeping each unit's geometry.
 
     The Markdown string is rendered from these units and the rebuild path reads
@@ -1647,6 +2136,10 @@ def _build_units(pages: list[Any]) -> list[_Unit]:
             repeated_furniture=repeated_furniture,
         )
     ]
+    return _group_units(classified, body_size)
+
+
+def _group_units(classified: list[tuple[int, _RawLine]], body_size: float) -> list[_Unit]:
     _mark_labels(classified, body_size)
     spacing_by_page = {
         page_no: _line_spacing([ln for pg, ln in classified if pg == page_no])
@@ -1795,9 +2288,7 @@ def _demote_continuation_headings(units: list[_Unit]) -> list[_Unit]:
     """
     kept: list[_Unit] = []
     for unit in units:
-        if unit.kind == "heading" and _starts_with_bullet(
-            unit.text.lstrip("#").strip()
-        ):
+        if unit.kind == "heading" and _starts_with_bullet(unit.text.lstrip("#").strip()):
             # An oversized bullet line is a list item, not a title: emit it as
             # one, marker restored, so the translator and the Verifier both see
             # a list structure instead of a stray glyph in prose.
@@ -1809,9 +2300,7 @@ def _demote_continuation_headings(units: list[_Unit]) -> list[_Unit]:
             previous = kept[-1]
             text = unit.text.lstrip("#").strip()
             reads_prev = (
-                previous.text
-                if previous.kind == "body"
-                else previous.text.lstrip("#").strip()
+                previous.text if previous.kind == "body" else previous.text.lstrip("#").strip()
             )
             if (
                 previous.kind in {"body", "heading", "list"}
@@ -1833,11 +2322,7 @@ def _line_close(previous: _Unit, unit: _Unit) -> bool:
     if not (previous.rects and unit.rects):
         return True
     same_page = previous.rects[-1][0] == unit.rects[0][0]
-    gap = (
-        float(unit.rects[0][2]) - float(previous.rects[-1][4])
-        if same_page
-        else float("inf")
-    )
+    gap = float(unit.rects[0][2]) - float(previous.rects[-1][4]) if same_page else float("inf")
     # A paragraph gap means the author started something new; only a
     # line-spacing gap makes this a wrapped continuation.
     return same_page and gap <= 14.0
@@ -1947,35 +2432,39 @@ def _units_for_block(
     return None
 
 
-#: ``(rotation, crop_x, crop_y, width, height)`` for one pdfplumber page.
-_PageTransform = tuple[int, float, float, float, float]
+#: ``(rotation, offset_x, offset_y, width, height, already_displayed)``.
+_PageTransform = tuple[int, float, float, float, float, bool]
 
 
-def _page_transforms(pages: list[Any]) -> dict[int, _PageTransform]:
-    """Per-page map from pdfplumber's frame to PyMuPDF's display frame.
-
-    pdfplumber reports text at MediaBox coordinates and in the unrotated page
-    frame. PyMuPDF's page rectangles — and therefore every redaction and
-    insertion the rebuild makes — start at the CropBox origin and are already
-    rotated for display. An inset CropBox (many print-ready PDFs carry a 1 cm
-    bleed) or a page with ``/Rotate 90`` would otherwise have the translation
-    printed at the wrong place, over source text the redaction did not reach.
-    """
+def _page_transforms(
+    pages: list[Any], fitz_document: Any | None = None
+) -> dict[int, _PageTransform]:
+    """Per-page map from pdfplumber's displayed MediaBox frame to PyMuPDF."""
     transforms: dict[int, _PageTransform] = {}
     for page_no, page in enumerate(pages):
         rotation = int(getattr(page, "rotation", 0) or 0) % 360
+        if fitz_document is not None:
+            fitz_page = fitz_document[page_no]
+            offset_x, offset_y = display_offset(fitz_page)
+            transforms[page_no] = (
+                rotation,
+                offset_x,
+                offset_y,
+                float(fitz_page.rect.width),
+                float(fitz_page.rect.height),
+                True,
+            )
+            continue
         crop = getattr(page, "cropbox", None)
         x0, y0 = (float(crop[0]), float(crop[1])) if crop else (0.0, 0.0)
         if rotation == 0:
             width = float(crop[2]) - x0 if crop else float(getattr(page, "width", 0.0))
             height = float(crop[3]) - y0 if crop else float(getattr(page, "height", 0.0))
         else:
-            # pdfplumber keeps the source coordinates in this orientation even
-            # though it reports the displayed width/height.
             width = float(getattr(page, "width", 0.0))
             height = float(getattr(page, "height", 0.0))
         if rotation or x0 or y0:
-            transforms[page_no] = (rotation, x0, y0, width, height)
+            transforms[page_no] = (rotation, x0, y0, width, height, False)
     return transforms
 
 
@@ -1986,11 +2475,11 @@ def _transform_rect(
     """A source rectangle in PyMuPDF's CropBox-relative, rotated page frame."""
     if transform is None:
         return rect
-    rotation, dx, dy, width, height = transform
+    rotation, dx, dy, width, height, displayed = transform
     page, x0, top, x1, bottom = rect
     x0, x1 = x0 - dx, x1 - dx
     top, bottom = top - dy, bottom - dy
-    if rotation == 0:
+    if displayed or rotation == 0:
         return (page, x0, top, x1, bottom)
     if rotation == 90:
         return (page, top, width - x1, bottom, width - x0)
@@ -2006,9 +2495,7 @@ def _transform_cell(cell: list[Any], transform: _PageTransform | None) -> list[A
     if transform is None or len(cell) < 4:
         return cell
     x0, top, x1, bottom, *rest = cell
-    page, tx0, ttop, tx1, tbottom = _transform_rect(
-        (0, x0, top, x1, bottom), transform
-    )
+    _page, tx0, ttop, tx1, tbottom = _transform_rect((0, x0, top, x1, bottom), transform)
     return [tx0, ttop, tx1, tbottom, *rest]
 
 
@@ -2085,6 +2572,11 @@ def bind_page_geometry(
                 [_transform_cell(cell, transform) if cell else cell for cell in row]
                 for row in owned[0].cells
             ]
+            geometry["direction"] = owned[0].direction
+            block.meta["table_id"] = owned[0].table_id
+            block.meta["table_part"] = owned[0].table_part
+            block.meta["table_continued"] = owned[0].table_continued
+            block.meta["cell_spans"] = [list(row) for row in owned[0].cell_spans]
         block.meta["pdf"] = geometry
         cursor = index + span
         bound += 1
@@ -2106,11 +2598,15 @@ def load_pdf_layout(data: bytes) -> Document:
     re-rendered as a layout-preserving PDF without a second extraction pass.
     """
     import pdfplumber
+    import pymupdf
 
-    with pdfplumber.open(io.BytesIO(data)) as pdf:
+    with (
+        pdfplumber.open(io.BytesIO(data)) as pdf,
+        pymupdf.open(stream=data, filetype="pdf") as fitz_document,
+    ):
         pages = list(pdf.pages)
-        units = _build_units(pages)
-        page_transforms = _page_transforms(pages)
+        units = _build_units(pages, fitz_document=fitz_document)
+        page_transforms = _page_transforms(pages, fitz_document)
         markdown = render_markdown(units)
     if not markdown.strip():
         raise ValueError("Layout extractor found no text in the PDF")
@@ -2120,6 +2616,18 @@ def load_pdf_layout(data: bytes) -> Document:
         source_format="pdf",
         extra_metadata={"converter": "layout", "pages": len(pages)},
     )
-    bind_page_geometry(doc, units, page_transforms)
+    bound = bind_page_geometry(doc, units, page_transforms)
+    heading_levels = Counter(block.level for block in doc.blocks if block.kind == "heading")
+    table_ids = {block.meta["table_id"] for block in doc.blocks if block.meta.get("table_id")}
+    doc.metadata["ingest"] = {
+        "layout_version": 2,
+        "tables": len(table_ids),
+        "table_parts": sum(bool(block.meta.get("table_id")) for block in doc.blocks),
+        "column_pages": len(
+            {unit.rects[0][0] for unit in units if unit.columns > 1 and unit.rects}
+        ),
+        "heading_levels": {str(level): heading_levels[level] for level in sorted(heading_levels)},
+        "unbound_blocks": len(doc.blocks) - bound,
+    }
     logger.debug("Layout extractor: {} pages -> {} blocks", len(pages), len(doc.blocks))
     return doc

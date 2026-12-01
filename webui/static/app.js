@@ -73,7 +73,6 @@ const STEP_WORDS = {
   glossary: "áp từ điển",
   summary_tree: "tóm tắt",
   plan: "lập kế hoạch",
-  preflight: "thử endpoint",
   analyse_chunks: "phân tích chunk",
   translate: "dịch",
   critic: "phản biện",
@@ -203,9 +202,6 @@ const state = {
      event carries — from being drawn twice. */
   logged: 0,
   loggedProblems: new Set(),
-  /* Whether the log shows only its failures. A 76-chunk run writes hundreds of
-     "xong" lines around the few that explain a bad run. */
-  logFails: false,
   /* The conclusion block's signature: the log redraws its ending only when the
      verdict or its figures changed, so a poll does not move the reader's view. */
   conclusionKey: "",
@@ -223,10 +219,14 @@ const state = {
      filled once per run so polling does not fetch the same answer again. */
   chunkInfo: {},
   hadEvents: false,
+  eventsLoaded: false,
   /* The resume notice that has already been raised: the resume record it
      belongs to, by its time. A notice is shown once for the attempt it
      describes, not on every poll of a run that goes on for an hour. */
   resumeSeen: 0,
+  /* The first poll establishes a baseline from replayed history; later resume
+     records are new facts for the page to announce. */
+  resumeHistoryLoaded: false,
   panesFor: null, // run_id the pane states below belong to
   source: "idle", // idle | loading | done | failed
   target: "idle",
@@ -1153,6 +1153,7 @@ function renderJob(detail) {
 
 function renderEmptyJob() {
   const job = byId("job");
+  show(job, true);
   job.dataset.state = "empty";
   setText(byId("job-title"), "Chưa mở lượt dịch nào");
   setText(byId("crumb-doc"), "Chưa mở lượt dịch nào");
@@ -1300,24 +1301,35 @@ function renderSteps(events, status) {
   }
 }
 
-/* A chunk is finished once anything about it reached a terminal state, whether
-   that was `ok` or `fail`: a failed chunk is not going to be retried by a later
-   poll, so counting it as unfinished would freeze the bar forever. */
+/* A chunk counts only after the pipeline has written its checkpoint. Step
+   events say what happened to a request, not whether durable work landed: a
+   failed or rejected chunk has no checkpoint and must not move the bar. */
 function chunksDone(events) {
-  const done = new Set();
+  let resumed = 0;
+  let verified = null;
+  let checkpointUsable = true;
+  const checkpointed = new Set();
   for (const event of events) {
-    if (!event.chunk_id) {
-      continue;
-    }
-    if (
-      event.status === "ok" ||
-      event.status === "fail" ||
-      event.status === "patched"
+    if (!event) continue;
+    if (event.type === "resume") {
+      resumed = Number(event.resumed_chunks) || 0;
+      verified = null;
+      checkpointUsable = Boolean(event.checkpoint_usable);
+      checkpointed.clear();
+    } else if (
+      checkpointUsable &&
+      event.type === "chunk_checkpoint" &&
+      String(event.status || "ok") === "ok" &&
+      event.chunk_id
     ) {
-      done.add(String(event.chunk_id));
+      checkpointed.add(String(event.chunk_id));
+    } else if (checkpointUsable && event.type === "run_end" && event.completion) {
+      const count = Number(event.completion.verified);
+      if (Number.isFinite(count)) verified = Math.max(0, count);
     }
   }
-  return done.size;
+  const landed = resumed + checkpointed.size;
+  return verified === null ? landed : Math.min(landed, verified);
 }
 
 /* ------------------------------------------------------------------ chunks */
@@ -1983,6 +1995,9 @@ function followRunning() {
 function resumeInfo(events) {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
+    if (event && event.type === "run_start") {
+      return null;
+    }
     if (event && event.type === "resume") {
       return {
         requested: Boolean(event.resume_requested),
@@ -2118,14 +2133,10 @@ function renderProgress(detail) {
   const fill = byId("bar-fill");
   const total = Number(run.chunks) || 0;
   const eventDone = chunksDone(state.events);
-  /* What the run replayed from checkpoint, and what its own events show, are
-     two witnesses of the same work once "Tiếp tục" continues a run in place:
-     the replayed chunks have their events in this very log. Adding the two
-     would count them twice — 34 chunks finished before a stop would read as
-     68/N. Take the larger of the two: at least the events show, and at least
-     the store replayed. */
-  const replayed = (resumeInfo(state.events) || {}).resumed || 0;
-  const done = Math.min(total, Math.max(eventDone, replayed));
+  /* chunksDone already includes the latest resume's checkpoint count and the
+     new checkpoint receipts. Taking a max with the resume count again would
+     let an old replay count override a smaller final verified verdict. */
+  const done = Math.min(total, eventDone);
   const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
   /* `stopped` is not a failure, so its bar keeps the unfinished look and the
      text says what happened; `running` is the only state still moving. */
@@ -2138,11 +2149,8 @@ function renderProgress(detail) {
           ? "fail"
           : "wait";
   bar.dataset.state = barState;
-  fill.style.width = `${run.status === "done" ? 100 : percent}%`;
-  bar.setAttribute(
-    "aria-valuenow",
-    String(run.status === "done" ? 100 : percent),
-  );
+  fill.style.width = `${percent}%`;
+  bar.setAttribute("aria-valuenow", String(percent));
 
   const info = resumeInfo(state.events);
   setText(
@@ -2223,7 +2231,7 @@ function progressWord(run, last, info) {
     /* Before this attempt's first step, a resume whose store had no matching
        chunk to replay says it re-translates rather than leaving the reader to
        watch the bar start over with no explanation. */
-    if (info && info.requested && info.resumed === 0) {
+    if (info && info.requested && info.resumed === 0 && info.ts !== state.resumeSeen) {
       return resumeNotice(info);
     }
     return "Đang chuẩn bị…";
@@ -2358,11 +2366,10 @@ function logClock(epochSeconds) {
    they were deciding about. */
 function logEntry(event, index) {
   const kind = String(event.type || "");
-  /* Two records are not work. A `decision` is routing detail already summarised
-     in "Đường đi"; a `checkpoint` is the pointer the page reads to find the
-     chunks a run has written. Neither has anything to say in the log, and an
-     empty row is not a record of anything. */
-  if (kind === "decision" || kind === "checkpoint") {
+  /* These records are not work. A `decision` is routing detail already
+     summarised in "Đường đi"; checkpoint records are the directory pointer and
+     the per-chunk receipts the progress bar counts. None is a log line. */
+  if (kind === "decision" || kind === "checkpoint" || kind === "chunk_checkpoint") {
     return null;
   }
   const status = String(event.status || "ok");
@@ -2425,10 +2432,13 @@ function logEntry(event, index) {
     entry.status = "note";
     entry.where = "Tiếp tục";
     const foreign = Number(event.reused_foreign) || 0;
-    entry.text = Number(event.resumed_chunks) || foreign
-      ? `dùng lại ${formatCount(event.resumed_chunks || foreign)} chunk đã dịch trước đó` +
-        (foreign ? ` (${formatCount(foreign)} từ model khác)` : "")
-      : resumeNotice({ usable: Boolean(event.checkpoint_usable), foreign });
+    const priorSkill = Number(event.reused_prior_skill) || 0;
+    entry.text = priorSkill
+      ? `dùng lại ${formatCount(priorSkill)} chunk đã xác minh từ skill trước — phần còn lại dùng skill hiện tại`
+      : Number(event.resumed_chunks) || foreign
+        ? `dùng lại ${formatCount(event.resumed_chunks || foreign)} chunk đã dịch trước đó` +
+          (foreign ? ` (${formatCount(foreign)} từ model khác)` : "")
+        : resumeNotice({ usable: Boolean(event.checkpoint_usable), foreign });
   } else if (!entry.text && (event.duration_ms || event.latency)) {
     const spent = formatDuration(Number(event.duration_ms || event.latency));
     entry.text = status === "ok" ? `mất ${spent}` : spent;
@@ -2763,7 +2773,7 @@ function conclusionFor(detail) {
   if (!isFinal(run.status)) {
     return null;
   }
-  const end = lastOfType(state.events, "run_end");
+  const end = currentAttemptEnd(state.events);
   const completion =
     detail.completion && Number(detail.completion.expected)
       ? detail.completion
@@ -2933,33 +2943,6 @@ function conclusionNode(verdict) {
   return item;
 }
 
-/* Show only the lines that explain a bad run, when the reader asks for that:
-   the row's own status is the filter, so a new line is filtered as it arrives. */
-function applyLogFilter() {
-  const list = byId("history");
-  const button = byId("log-fails");
-  if (!list || !button) {
-    return;
-  }
-  button.setAttribute("aria-pressed", state.logFails ? "true" : "false");
-  for (const row of list.querySelectorAll(".log-line")) {
-    row.hidden = state.logFails && row.dataset.status !== "fail";
-  }
-}
-
-/* The first failing line, wherever the reader is: a log is read backwards from
-   a verdict, and this is the one jump that is always needed. */
-function jumpToFirstFailure() {
-  const list = byId("history");
-  if (!list) {
-    return;
-  }
-  const row = list.querySelector('.log-line[data-status="fail"]');
-  if (row) {
-    row.scrollIntoView({ block: "center" });
-  }
-}
-
 /* Draw the ending under the log, and only redraw it when its content changed:
    a poll that re-created the block on every tick would throw away the reader's
    place in the list while a long run writes lines above it. */
@@ -3018,32 +3001,32 @@ function renderLog() {
     list.append(logRow(entry));
     added += 1;
   }
-  /* The child's own last words, when it died before writing any event: the
-     server reports them and nothing in the feed carries them. */
-  const covered = loggedProblemKeys();
-  for (const problem of (state.detail && state.detail.problems) || []) {
-    const key = `${problem.step || ""}::${problem.chunk_id || ""}`;
-    if (covered.has(key) || state.loggedProblems.has(key)) {
-      continue;
+  // Replayed events must arrive before server-side problem summaries.
+  if (state.eventsLoaded) {
+    const covered = loggedProblemKeys();
+    for (const problem of (state.detail && state.detail.problems) || []) {
+      const key = `${problem.step || ""}::${problem.chunk_id || ""}`;
+      if (covered.has(key) || state.loggedProblems.has(key)) {
+        continue;
+      }
+      state.loggedProblems.add(key);
+      const cause = String(problem.cause || "");
+      list.append(
+        logRow({
+          ts: 0,
+          status: "fail",
+          where: STEP_WORDS[problem.step] || problem.step || "Lượt chạy",
+          chunk: displayChunkId(problem.chunk_id),
+          text: displayChunkText(
+            [CAUSE_WORDS[cause] || cause, String(problem.message || "")]
+              .filter(Boolean)
+              .join(" · "),
+          ),
+        }),
+      );
     }
-    state.loggedProblems.add(key);
-    const cause = String(problem.cause || "");
-    list.append(
-      logRow({
-        ts: 0,
-        status: "fail",
-        where: STEP_WORDS[problem.step] || problem.step || "Lượt chạy",
-        chunk: displayChunkId(problem.chunk_id),
-        text: displayChunkText(
-          [CAUSE_WORDS[cause] || cause, String(problem.message || "")]
-            .filter(Boolean)
-            .join(" · "),
-        ),
-      }),
-    );
+    renderConclusion(added);
   }
-  renderConclusion(added);
-  applyLogFilter();
   /* Only a reader already at the end wants to be carried along; someone
      scrolling back through the log is left where they are. */
   if (atEnd) {
@@ -3071,6 +3054,17 @@ function lastOfType(events, type) {
     if (events[i] && events[i].type === type) {
       return events[i];
     }
+  }
+  return null;
+}
+
+// A resumed run keeps old verdicts in the same stream; only the newest attempt can end this report.
+function currentAttemptEnd(events) {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    if (!event) continue;
+    if (event.type === "run_end") return event;
+    if (event.type === "resume" || event.type === "run_start") return null;
   }
   return null;
 }
@@ -3112,7 +3106,6 @@ function cumulativeTotals(events, end) {
     attempts: 0,
     tokens: { sent: 0, received: 0, cached: 0 },
     calls: 0,
-    retries: 0,
     chunk_retries: 0,
     fallbacks: 0,
     duration_ms: 0,
@@ -3134,7 +3127,6 @@ function cumulativeTotals(events, end) {
     total.tokens.received += Number(tokens.received) || 0;
     total.tokens.cached += Number(tokens.cached) || 0;
     total.calls += Number(event.calls) || 0;
-    total.retries += Number(event.retries) || 0;
     total.chunk_retries += Number(event.chunk_retries) || 0;
     total.fallbacks += Number(event.fallbacks) || 0;
     total.duration_ms += Number(event.duration_ms) || 0;
@@ -3169,7 +3161,10 @@ function reportFor(detail) {
   }
   const chunkStats = Array.from(chunkTotals(events).values());
   const retried = chunkStats.filter((entry) => entry.retranslated > 0);
-  const end = lastOfType(events, "run_end");
+  const end = currentAttemptEnd(events);
+  const expected = Number(run.chunks) || 0;
+  const checkpointed = expected ? Math.min(expected, chunksDone(events)) : chunksDone(events);
+  const resume = resumeInfo(events) || {};
   const cumulative = cumulativeTotals(events, end);
   /* The skill the run started with: recorded on `run_start` so the report can
      name what shaped these translations, not just how they scored. */
@@ -3212,6 +3207,9 @@ function reportFor(detail) {
     skill: (start && start.skill) || null,
     finished: isFinal(run.status),
     counts: counts,
+    checkpointExpected: expected,
+    checkpointed: checkpointed,
+    checkpointUsable: resume.usable !== false,
     failed: cells.filter((cell) => cell.state === "fail"),
     retried: retried,
     retranslateRuns: retried.reduce((sum, entry) => sum + entry.retranslated, 0),
@@ -3224,7 +3222,6 @@ function reportFor(detail) {
       .filter((entry) => entry.ms > 0)
       .sort((a, b) => b.ms - a.ms)
       .slice(0, 8),
-    resumed: (resumeInfo(events) || {}).resumed || 0,
     /* Summed attempts are authoritative; `cumulative` may predate the logs it
        should have counted (an old run rebuilt today starts its total at zero),
        so take the larger of the two rather than letting it hide the old time. */
@@ -3271,14 +3268,26 @@ function reportFacts(report) {
   const attempts = Number(cumulative.attempts) || 0;
   const suffix = attempts > 1 ? ` · tổng ${formatCount(attempts)} lượt` : "";
   const total = counts.wait + counts.running + counts.ok + counts.fail;
-  const facts = [];
-  facts.push([
-    "Chunk",
-    `${formatCount(counts.ok)}/${formatCount(total)} xong` +
-      (counts.fail ? ` · ${formatCount(counts.fail)} lỗi` : "") +
-      (counts.wait ? ` · ${formatCount(counts.wait)} chưa dịch` : "") +
-      (counts.running ? ` · ${formatCount(counts.running)} đang dịch` : ""),
-  ]);
+  const expected = Number(report.checkpointExpected) || 0;
+  const checkpointed = Number(report.checkpointed) || 0;
+  const remaining = Math.max(0, expected - checkpointed);
+  const chunkFacts = [];
+  if (expected) {
+    chunkFacts.push(
+      report.checkpointUsable
+        ? `${formatCount(checkpointed)}/${formatCount(expected)} có checkpoint`
+        : "checkpoint không khả dụng",
+    );
+    if (report.checkpointUsable && remaining) {
+      chunkFacts.push(`còn ${formatCount(remaining)} chưa checkpoint`);
+    }
+  } else {
+    chunkFacts.push(`${formatCount(counts.ok)}/${formatCount(total)} xong`);
+  }
+  if (counts.fail) chunkFacts.push(`${formatCount(counts.fail)} lỗi`);
+  if (counts.wait) chunkFacts.push(`${formatCount(counts.wait)} chưa dịch`);
+  if (counts.running) chunkFacts.push(`${formatCount(counts.running)} đang dịch`);
+  const facts = [["Chunk", chunkFacts.join(" · ")]];
   if (Number(cumulative.verify_skipped)) {
     facts.push([
       "Kiểm định ngữ nghĩa",
@@ -3298,7 +3307,7 @@ function reportFacts(report) {
   /* A finished run has no "currently": its last sample is always zero, so the
      peak is the only number that means anything and the answer says so. */
   facts.push([
-    "Api calls",
+    "Concurrency",
     activeApiCalls === null && maxActiveApiCalls === null
       ? "chưa đo được"
       : report.finished
@@ -3318,20 +3327,14 @@ function reportFacts(report) {
     facts.push(["Số lượt chạy", formatCount(attempts)]);
   }
   facts.push([
-    "Phải dịch lại",
+    "Dịch lại",
     report.retried.length
       ? `${formatCount(report.retranslateRuns)} lần ở ${formatCount(report.retried.length)} chunk`
       : "không có",
   ]);
-  if (report.resumed) {
-    facts.push(["Dùng lại checkpoint", `${formatCount(report.resumed)} chunk`]);
-  }
   const consistency = consistencyText(end);
   if (consistency) {
     facts.push(["Nhất quán thuật ngữ", consistency]);
-  }
-  if (Number(cumulative.retries)) {
-    facts.push(["Lượt thử lại của nhà cung cấp", formatCount(cumulative.retries) + suffix]);
   }
   const tokens = cumulative.tokens || null;
   if (tokens && (tokens.sent || tokens.received)) {
@@ -3345,14 +3348,11 @@ function reportFacts(report) {
   /* What this run was asked to do: how the document was split and when it
      started. These used to sit in a row of tags under the title; they belong
      with the rest of the run's figures. */
-  if (run.chunks) {
-    facts.push(["Số chunk", formatCount(run.chunks)]);
-  }
   if (run.started) {
     facts.push(["Bắt đầu", formatTime(run.started)]);
   }
   facts.push([
-    "Kết thúc",
+    "Trạng thái",
     end
       ? Number(end.exit_code) === 0
         ? "thành công"
@@ -3398,7 +3398,11 @@ function renderReport(detail) {
     /* A run that is still going has working figures, not a verdict: say which
        it is rather than letting a reader file it away as final. */
     box.append(
-      element("p", "note", "Lượt đang chạy — số liệu tạm tính, sẽ đầy đủ khi lượt kết thúc."),
+      element(
+        "p",
+        "note",
+        "Lượt đang chạy — số liệu tạm tính cập nhật theo checkpoint; kết quả xác minh cuối cùng hiển thị khi lượt kết thúc.",
+      ),
     );
   }
   const facts = element("section", "report-facts");
@@ -3975,6 +3979,7 @@ async function loadDetail(runId) {
   renderJob(detail);
   renderProgress(detail);
   renderPanes();
+  show(byId("job"), true);
   renderJobs();
 }
 
@@ -3984,12 +3989,15 @@ async function openJob(runId) {
   hideBanner();
   if (state.open !== runId) {
     state.open = runId;
+    show(byId("job"), false);
     state.detail = null;
     state.events = [];
     state.next = 0;
     state.seenStatus = null;
     state.hadEvents = false;
+    state.eventsLoaded = false;
     state.resumeSeen = 0;
+    state.resumeHistoryLoaded = false;
     state.panesFor = runId;
     state.source = "idle";
     state.target = "idle";
@@ -4062,6 +4070,7 @@ async function pollRun(runId) {
   if (state.open !== runId) {
     return; // the reader moved to another run
   }
+  state.eventsLoaded = true;
   state.next = Number(payload.next) || state.next;
   if (payload.events && payload.events.length) {
     state.events = state.events.concat(payload.events);
@@ -4084,7 +4093,10 @@ async function pollRun(runId) {
      blink in and out for as long as the run went on — a warning about the
      start of the attempt, chasing a reader through the hour that followed. */
   const resume = resumeInfo(state.events);
-  if (
+  if (!state.resumeHistoryLoaded) {
+    state.resumeHistoryLoaded = true;
+    state.resumeSeen = resume ? resume.ts : 0;
+  } else if (
     resume &&
     resume.ts &&
     resume.ts !== state.resumeSeen &&
@@ -4227,6 +4239,7 @@ async function deleteRun(runId) {
     state.seenStatus = null;
     state.hadEvents = false;
     state.resumeSeen = 0;
+    state.resumeHistoryLoaded = false;
     state.panesFor = null;
     state.source = "idle";
     state.target = "idle";
@@ -5000,11 +5013,6 @@ function wire() {
        asked to see it now. */
     renderChunks(state.detail);
   });
-  byId("log-fails").addEventListener("click", () => {
-    state.logFails = !state.logFails;
-    applyLogFilter();
-  });
-  byId("log-first-fail").addEventListener("click", () => jumpToFirstFailure());
   /* A chunk named in the conclusion's table is a pointer into the log: clicking
      it walks the reader to that chunk's lines instead of making them search. */
   byId("history").addEventListener("click", (event) => {

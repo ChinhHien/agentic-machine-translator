@@ -128,7 +128,7 @@ PERMANENT_HINTS = (
 #: started, and a resumed run replays it verbatim so it keeps hitting the very
 #: same checkpoints. An option the CLI has since dropped would stop the child
 #: before it started, so a stored command is filtered down to these first.
-CLI_VALUE_OPTIONS = frozenset({"--file", "--out", "--format"})
+CLI_VALUE_OPTIONS = frozenset({"--file", "--out", "--format", "--resume-exclude"})
 CLI_FLAGS = frozenset({"--quiet", "--resume"})
 
 
@@ -191,6 +191,24 @@ def _with_format(argv: list[str], fmt: str) -> list[str]:
         out[index + 1] = fmt
     else:
         out.append(fmt)
+    return out
+
+
+def _with_resume_exclusions(argv: list[str], chunk_ids: list[str]) -> list[str]:
+    """Replace the internal exclusion list carried by a resumed command."""
+    out: list[str] = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        index += 1
+        if token == "--resume-exclude":
+            index += 1
+        elif token.startswith("--resume-exclude="):
+            continue
+        else:
+            out.append(token)
+    if chunk_ids:
+        out += ["--resume-exclude", ",".join(chunk_ids)]
     return out
 
 
@@ -567,7 +585,7 @@ class RunManager:
         argv = _current_options(list(record.command))
         if "--resume" not in argv:
             argv.append("--resume")
-        record.command = argv
+        record.command = _with_resume_exclusions(argv, self._resume_exclusions(run_id))
         # Read from the run's own `run_start` record when the field is not
         # filled in yet: checkpoints are keyed by the model (and the tokenizer
         # it picks), so a resumed attempt that fell back to the server's
@@ -654,6 +672,7 @@ class RunManager:
         argv = _current_options(list(record.command))
         if "--resume" not in argv:
             argv.append("--resume")
+        argv = _with_resume_exclusions(argv, self._resume_exclusions(run_id))
         record.command = _with_format(argv, "both")
         pinned, stale = self._pinned_or_current(record, run_id)
         archived = self._archive_outputs(record) if stale else None
@@ -879,6 +898,26 @@ class RunManager:
             "text": "\n\n".join(text for _, text in written),
         }
 
+    def _resume_exclusions(self, run_id: str) -> list[str]:
+        """Chunk ids the latest completed verdict says still need work."""
+        events, _next, _malformed = self.events(run_id, 0)
+        for event in reversed(events):
+            if str(event.get("type") or "") != "run_end":
+                continue
+            completion = event.get("completion")
+            if not isinstance(completion, dict):
+                continue
+            incomplete = completion.get("incomplete")
+            if not isinstance(incomplete, list):
+                continue
+            out: set[str] = set()
+            for item in incomplete:
+                chunk_id = item.get("chunk", "") if isinstance(item, dict) else item
+                if isinstance(chunk_id, str) and chunk_id:
+                    out.add(chunk_id)
+            return sorted(out)
+        return []
+
     def _checkpoint_dir(self, run_id: str) -> Path | None:
         """The directory this run's own log says its checkpoints live in.
 
@@ -899,7 +938,6 @@ class RunManager:
                 candidate = self.root / candidate
             if is_within(self.root, candidate) and candidate.is_dir():
                 return candidate
-            return None
         return None
 
     def chunk_record(self, run_id: str, chunk_id: str) -> dict[str, Any] | None:

@@ -121,7 +121,7 @@ viết cho Planner, bốn agent còn lại có đúng bộ biến đó.
 | `CHUNK_RETRY_MAX_DELAY` | `120` | Trần khoảng chờ đó (giây). |
 | `CHUNK_MAX_ATTEMPTS` | `6` | Số lần thử của một chunk trước khi bỏ cho lượt này. |
 | `CHUNK_STOP_AFTER_FAILURES` | `3` | Số chunk liên tiếp hết endpoint dự phòng thì coi là sự cố và dừng lượt; dưới ngưỡng đó chunk chỉ thành lỗ hổng (exit 2). |
-| `PREFLIGHT` | `true` | Gọi thử một câu qua Planner/Translator/Verifier trước khi dịch, để sai khoá hay sai model lộ ra trong vài giây thay vì ở chunk cuối. |
+| `PREFLIGHT` | `true` | Gọi thử ẩn một câu qua Planner/Translator/Verifier trước khi dịch. Không hiển thị trên WebUI; nếu thất bại chỉ ghi log rồi tiếp tục, lỗi thật vẫn được xử lý ở lời gọi của từng tác tử. |
 | `VERIFY_UNAVAILABLE_RETRIES` | `2` | Số lần hỏi lại Verifier trên chính draft khi verdict không tới. |
 | `VERIFY_RETRY_DELAY` | `5` | Chờ giữa các lần đó (giây). |
 | `COMPLETION_ROUNDS` | `2` | Số vòng quét các chunk còn thiếu checkpoint. |

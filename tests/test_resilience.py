@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import httpx
 import pytest
 import respx
@@ -456,6 +458,78 @@ def test_resilience_timeout_exhausted_falls_back():
     assert RetryStats.snapshot()["fallbacks"] == 1
 
 
+@pytest.mark.parametrize("statuses", [(503, 524), (524, 503)])
+def test_resilience_gateway_outage_falls_back_after_two(statuses, _fast_resilience):
+    calls: list[int] = []
+
+    def primary():
+        calls.append(1)
+        status = statuses[min(len(calls) - 1, len(statuses) - 1)]
+        raise TransientError("gateway unavailable", status=status)
+
+    out = call_with_resilience(
+        primary,
+        lambda *a, **k: "backup-ok",
+        retry_cfg=RetryConfig(max_retries=3),
+    )
+    assert out == "backup-ok"
+    assert len(calls) == 2
+    assert len(_fast_resilience) == 1
+    assert RetryStats.snapshot()["transient_retries"] == 1
+    assert RetryStats.snapshot()["fallbacks"] == 1
+
+
+def test_resilience_gateway_outage_recovery_does_not_fallback(_fast_resilience):
+    calls: list[int] = []
+
+    def primary():
+        calls.append(1)
+        if len(calls) == 1:
+            raise TransientError("service unavailable", status=503)
+        return "primary-ok"
+
+    out = call_with_resilience(
+        primary,
+        lambda *a, **k: "backup-ok",
+        retry_cfg=RetryConfig(max_retries=3),
+    )
+    assert out == "primary-ok"
+    assert len(calls) == 2
+    assert _fast_resilience == [2.0]
+    assert RetryStats.snapshot()["fallbacks"] == 0
+
+
+def test_resilience_other_transient_keeps_normal_retries(_fast_resilience):
+    calls: list[int] = []
+
+    def primary():
+        calls.append(1)
+        raise TransientError("server error", status=500)
+
+    out = call_with_resilience(
+        primary,
+        lambda *a, **k: "backup-ok",
+        retry_cfg=RetryConfig(max_retries=2),
+    )
+    assert out == "backup-ok"
+    assert len(calls) == 3
+    assert _fast_resilience == [2.0, 4.0]
+    assert RetryStats.snapshot()["transient_retries"] == 2
+
+
+def test_resilience_gateway_outage_without_backup_keeps_normal_retries(_fast_resilience):
+    calls: list[int] = []
+
+    def primary():
+        calls.append(1)
+        raise TransientError("service unavailable", status=503)
+
+    with pytest.raises(NoBackupError):
+        call_with_resilience(primary, None, retry_cfg=RetryConfig(max_retries=2))
+    assert len(calls) == 3
+    assert _fast_resilience == [2.0, 4.0]
+
+
 def test_resilience_no_backup_says_the_attempts_are_spent():
     """No backup to switch to is the pipeline's own state, and it is said so.
 
@@ -482,6 +556,38 @@ def test_resilience_backup_failure_propagates():
 
     with pytest.raises(PermanentError):
         call_with_resilience(always, backup, retry_cfg=RetryConfig(max_retries=1))
+
+
+@pytest.mark.parametrize("status", [None, 503])
+def test_resilience_backup_failure_logs_provider_and_elapsed(monkeypatch, status):
+    log = Mock()
+    monkeypatch.setattr("polyglot_lc.llm.resilience.logger", log)
+
+    def primary():
+        raise TransientError("primary unavailable", status=524)
+
+    def backup():
+        raise TransientError("backup unavailable", status=status)
+
+    with pytest.raises(TransientError, match="backup unavailable"):
+        call_with_resilience(
+            primary,
+            backup,
+            retry_cfg=RetryConfig(max_retries=0),
+            provider=BASE,
+            model="test-model",
+            backup_provider="http://backup.test/v1",
+            backup_model="backup-model",
+        )
+
+    log.error.assert_called_once()
+    message = log.error.call_args.args[0].format(*log.error.call_args.args[1:])
+    assert f"primary={BASE}/test-model" in message
+    assert "backup=http://backup.test/v1/backup-model" in message
+    assert f"status={status or '?'}" in message
+    assert "error_type=TransientError" in message
+    assert "error=backup unavailable" in message
+    assert "elapsed=" in message
 
 
 def test_zero_retries_falls_back_immediately(_fast_resilience):

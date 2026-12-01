@@ -238,6 +238,14 @@ def translate(
             "Passing a known id is how a trace is later tied to a launcher's own record.",
         ),
     ] = None,
+    resume_exclude: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--resume-exclude",
+            hidden=True,
+            help="Internal resume exclusion list from the WebUI's previous verdict.",
+        ),
+    ] = None,
 ) -> None:
     """Translate FILE with the multi-agent pipeline."""
     from polyglot_lc.pipeline import PipelineResult, TranslationPipeline
@@ -263,6 +271,12 @@ def translate(
             checkpoint_dir=str(checkpoint_dir) if checkpoint_dir else None,
             output_format=output_format,
             reuse_foreign=reuse_foreign,
+            resume_exclude=[
+                chunk_id
+                for value in resume_exclude or []
+                for chunk_id in value.split(",")
+                if chunk_id
+            ],
         )
     except Exception as exc:
         console.print(f"Run failed: {type(exc).__name__}: {exc}", markup=False)

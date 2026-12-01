@@ -93,6 +93,16 @@ def test_markdown_inline_formatting_stripped():
     assert "**" not in para.text
 
 
+def test_markdown_preserves_html_looking_pdf_text():
+    doc = parse_markdown(
+        "| Tag | Meaning |\n| --- | --- |\n| <html> | document root |\n\n</html>\n",
+        source_format="pdf",
+    )
+    table = next(block for block in doc.blocks if block.meta.get("table"))
+    assert table.meta["rows"][1][0] == "<html>"
+    assert any(block.text == "</html>" for block in doc.blocks)
+
+
 def test_shield_and_restore_roundtrip():
     text, mapping = shield_code_blocks("before\n```py\nSECRET_PAYLOAD_XYZ\n```\nafter")
     assert "SECRET_PAYLOAD_XYZ" not in text

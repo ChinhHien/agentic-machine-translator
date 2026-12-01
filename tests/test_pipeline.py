@@ -910,19 +910,14 @@ def test_a_provider_that_answers_with_nothing_does_not_hold_the_run(
     RetryStats.reset()
 
 
-def test_a_failed_preflight_stops_before_any_translation(
+def test_a_failed_preflight_is_logged_without_blocking_translation(
     mock_env, tmp_path, monkeypatch, sample_pdf_file
 ):
-    """A wrong key is answered in seconds, not at chunk 73.
-
-    The canary asks each agent for one word through the real client path before
-    the run spends anything. When it fails, the run ends with the reason, no
-    chunk is translated, and no half-written file is left behind.
-    """
+    """The endpoint canary is diagnostic only and never becomes a WebUI phase."""
     import os
 
     from polyglot_lc.agents.translator import TranslatorAgent
-    from polyglot_lc.pipeline import preflight
+    from polyglot_lc.pipeline import coordinator, preflight
 
     os.environ["LOG_JSONL"] = "1"
 
@@ -932,21 +927,35 @@ def test_a_failed_preflight_stops_before_any_translation(
         def summary(self) -> str:
             return "kiểm tra trước khi chạy thất bại: TRANSLATOR: 401 invalid api key"
 
-        def as_dicts(self) -> list[dict]:
-            return [{"agent": "TRANSLATOR", "ok": False, "detail": "401"}]
+    calls: list[str] = []
+    translate = TranslatorAgent.translate
 
-    def never(self, *args, **kwargs):
-        raise AssertionError("a chunk was translated after a failed preflight")
+    def counting_translate(self, prompt, chunk_id=""):
+        calls.append(chunk_id)
+        return translate(self, prompt, chunk_id=chunk_id)
+
+    warnings: list[str] = []
+    warning = coordinator.logger.warning
+
+    def record_warning(message, *args, **kwargs):
+        warnings.append(str(message).format(*args))
+        warning(message, *args, **kwargs)
 
     monkeypatch.setattr(preflight, "run_preflight", lambda configs: Failed())
-    monkeypatch.setattr(TranslatorAgent, "translate", never)
+    monkeypatch.setattr(TranslatorAgent, "translate", counting_translate)
+    monkeypatch.setattr(coordinator.logger, "warning", record_warning)
 
     target = tmp_path / "preflight.md"
     result = _run_pipeline(sample_pdf_file, target)
 
-    assert "TRANSLATOR" in result.fatal_error
-    assert result.chunks_failed == result.chunks
-    assert not target.exists()
+    assert calls
+    assert not result.fatal_error
+    assert result.chunks_failed == 0
+    assert target.exists()
+    assert any("Preflight failed; continuing" in message for message in warnings)
+    with open(result.log_path, encoding="utf-8") as fh:
+        records = [json.loads(line) for line in fh]
+    assert not any(record.get("step") == "preflight" for record in records)
 
 
 class _PermanentForOne:
@@ -1318,15 +1327,23 @@ def test_pdf_only_failure_is_a_failed_run(mock_env, sample_pdf_file, monkeypatch
     assert end["fatal_error"] == result.fatal_error
 
 
+@pytest.mark.parametrize("failure_mode", ["exception", "missing_file"])
 def test_a_failed_pdf_beside_markdown_is_only_a_warning(
-    mock_env, sample_pdf_file, monkeypatch, tmp_path
+    mock_env, sample_pdf_file, monkeypatch, tmp_path, failure_mode
 ):
-    from polyglot_lc.pipeline import TranslationPipeline, coordinator
+    from polyglot_lc.pipeline import TranslationPipeline, coordinator, pdf_output
+
+    monkeypatch.setenv("LOG_JSONL", "1")
 
     def boom(*args, **kwargs):
         raise RuntimeError("font exploded")
 
-    monkeypatch.setattr(coordinator, "rebuild_pdf", boom)
+    def missing_file(*args, **kwargs):
+        return pdf_output.RebuildStats()
+
+    monkeypatch.setattr(
+        coordinator, "rebuild_pdf", boom if failure_mode == "exception" else missing_file
+    )
     result = TranslationPipeline(quiet=True).run(
         sample_pdf_file,
         src="en",
@@ -1340,6 +1357,19 @@ def test_a_failed_pdf_beside_markdown_is_only_a_warning(
     assert Path(result.output_path).is_file()
     assert result.pdf_path == ""
     assert any("PDF rebuild failed" in error for error in result.errors)
+    records = [
+        json.loads(line) for line in Path(result.log_path).read_text(encoding="utf-8").splitlines()
+    ]
+    errors = [
+        record
+        for record in records
+        if record.get("type") == "error" and record.get("step") == "assemble_output"
+    ]
+    assert len(errors) == 1
+    assert errors[0]["status"] == "fail"
+    assert "PDF rebuild failed" in errors[0]["error"]
+    end = [record for record in records if record.get("type") == "run_end"][-1]
+    assert end["problems"] == 2
 
 
 def test_write_atomic_retries_a_held_target(monkeypatch, tmp_path):

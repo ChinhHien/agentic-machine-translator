@@ -168,6 +168,57 @@ def test_resume_continues_the_run_in_place_with_its_own_command(repo, planned):
     assert kw["env"]["LOGS_DIR"] == str(repo / "logs" / "webui" / stopped.run_id)
 
 
+def test_resume_carries_the_previous_verdicts_incomplete_ids(repo, planned):
+    made: list = []
+    mgr = _manager(repo, made)
+    rec = mgr.start(file="doc.pdf", mock=False)
+    original = list(rec.command)
+    stopped = _stopped(mgr, rec)
+    log = mgr.logs_dir(rec.run_id) / "run_20260101_000000.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "type": "run_end",
+                "completion": {
+                    "expected": 3,
+                    "incomplete": [
+                        {"chunk": "chunk-001", "reason": "verification rejected"},
+                        {"chunk": "chunk-002", "reason": "missing translation"},
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mgr.resume(stopped.run_id)
+
+    assert made[1][0] == original + [
+        "--resume",
+        "--resume-exclude",
+        "chunk-001,chunk-002",
+    ]
+
+
+def test_checkpoint_pointer_falls_back_to_the_last_existing_directory(repo, planned):
+    mgr = _manager(repo)
+    rec = mgr.start(file="doc.pdf", mock=False)
+    old = repo / "data" / "checkpoints" / "old-key"
+    old.mkdir(parents=True)
+    missing = repo / "data" / "checkpoints" / "new-key"
+    log = mgr.logs_dir(rec.run_id) / "run_20260101_000000.jsonl"
+    log.write_text(
+        json.dumps({"type": "checkpoint", "path": str(old)})
+        + "\n"
+        + json.dumps({"type": "checkpoint", "path": str(missing)})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert mgr._checkpoint_dir(rec.run_id) == old
+
+
 def test_finish_resumes_the_same_run_and_asks_for_both_formats(repo, planned):
     """An old Markdown-only run gets one action that finishes it and merges its PDF.
 

@@ -247,6 +247,9 @@ class CheckpointStore:
     def _stats_path(self, doc_key: str) -> Path:
         return self.dir_for(doc_key) / "stats.json"
 
+    def _completion_path(self, doc_key: str) -> Path:
+        return self.dir_for(doc_key) / "completion.json"
+
     def _bank_path(self, chunk_hash: str) -> Path:
         digest = hashlib.sha1(chunk_hash.encode("utf-8")).hexdigest()[:16]
         return self.root / "_bank" / f"{digest}.json"
@@ -254,16 +257,18 @@ class CheckpointStore:
     # ------------------------------------------------------------------
     # IO (all best-effort)
     # ------------------------------------------------------------------
-    def _write_json(self, path: Path, payload: dict[str, Any]) -> None:
+    def _write_json(self, path: Path, payload: dict[str, Any]) -> bool:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             tmp.replace(path)
+            return True
         except OSError as exc:
             if not self._broken:
                 logger.warning("Checkpointing disabled: {} ({})", exc, path)
             self._broken = True
+            return False
 
     def _read_json(self, path: Path) -> dict[str, Any] | None:
         try:
@@ -306,14 +311,28 @@ class CheckpointStore:
         raw = self._read_json(self._stats_path(doc_key))
         return raw if isinstance(raw, dict) else {}
 
+    def save_completion(self, doc_key: str, completion: dict[str, Any]) -> None:
+        """Persist the final verdict so a later resume can exclude rejected chunks."""
+        if not self.usable:
+            return
+        with self._lock:
+            self._write_json(self._completion_path(doc_key), dict(completion))
+
+    def load_completion(self, doc_key: str) -> dict[str, Any]:
+        """The previous attempt's completion verdict, or ``{}``."""
+        if not self.usable:
+            return {}
+        raw = self._read_json(self._completion_path(doc_key))
+        return raw if isinstance(raw, dict) else {}
+
     def put(
         self,
         doc_key: str,
         checkpoint: ChunkCheckpoint,
         *,
         bank: bool = True,
-    ) -> None:
-        """Persist one finished chunk under its job, and in the content bank.
+    ) -> bool:
+        """Persist one finished chunk and report whether its file landed.
 
         The bank is keyed by the chunk's own hash — its text — rather than by
         the job, so a chunk another model already translated can still be found
@@ -322,7 +341,7 @@ class CheckpointStore:
         bank entry into a new job must not relabel the old model's words.
         """
         if not self.usable:
-            return
+            return False
         if not checkpoint.model:
             checkpoint.model = self.model
         if not checkpoint.source_doc_key:
@@ -330,9 +349,12 @@ class CheckpointStore:
         if not checkpoint.content_key:
             checkpoint.content_key = self.content_key
         with self._lock:
-            self._write_json(self._chunk_path(doc_key, checkpoint.chunk_id), checkpoint.to_dict())
+            written = self._write_json(
+                self._chunk_path(doc_key, checkpoint.chunk_id), checkpoint.to_dict()
+            )
             if bank and checkpoint.translated.strip():
                 self._write_json(self._bank_path(checkpoint.chunk_hash), checkpoint.to_dict())
+        return written
 
     def bank_get(self, chunk_hash: str, content_key: str = "") -> ChunkCheckpoint | None:
         """A verified translation of exactly this chunk text, from any job.
@@ -382,7 +404,7 @@ class CheckpointStore:
             return {}
         out: dict[str, ChunkCheckpoint] = {}
         for path in self.dir_for(doc_key).glob("*.json"):
-            if path.name in {"meta.json", "stats.json"}:
+            if path.name in {"meta.json", "stats.json", "completion.json"}:
                 continue
             checkpoint = ChunkCheckpoint.from_dict(self._read_json(path))
             if checkpoint is not None:

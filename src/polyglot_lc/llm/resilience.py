@@ -50,6 +50,10 @@ RETRYABLE_STATUS = frozenset(
 #: nonsense value must not park the run for an hour either.
 MAX_HINT_WAIT = 300.0
 
+#: Gateway failures where another primary retry is unlikely to help quickly.
+_EARLY_FALLBACK_STATUSES = frozenset({503, 524})
+_EARLY_FALLBACK_AFTER = 2
+
 
 class LLMError(RuntimeError):
     """Base for normalized provider failures (kept for backwards compat)."""
@@ -506,7 +510,22 @@ def call_with_resilience(
                 backup, args, kwargs, err, provider, model, backup_provider, backup_model
             )
         last = err
+        gateway_streak = int(getattr(err, "status", None) in _EARLY_FALLBACK_STATUSES)
         for attempt in range(cfg.max_retries):
+            if backup is not None and gateway_streak >= _EARLY_FALLBACK_AFTER:
+                logger.warning(
+                    "LLM early fallback | provider={} model={} status={} "
+                    "consecutive={} -> backup={}/{}",
+                    provider or "?",
+                    model or "?",
+                    getattr(err, "status", None) or "?",
+                    gateway_streak,
+                    backup_provider or "?",
+                    backup_model or "?",
+                )
+                return _fallback_or_raise(
+                    backup, args, kwargs, err, provider, model, backup_provider, backup_model
+                )
             wait = jittered_delay(cfg, attempt)
             reason = "transient error: exponential backoff"
             hinted = getattr(err, "retry_after", None)
@@ -530,6 +549,10 @@ def call_with_resilience(
                     # the truncation reaches the caller, which raises the cap
                     # and re-asks, instead of spending the backup endpoint.
                     raise retry_err from None
+                if getattr(retry_err, "status", None) in _EARLY_FALLBACK_STATUSES:
+                    gateway_streak += 1
+                else:
+                    gateway_streak = 0
                 err = retry_err  # a fresh body may carry a fresh hint
         return _fallback_or_raise(
             backup, args, kwargs, last, provider, model, backup_provider, backup_model
@@ -569,4 +592,20 @@ def _fallback_or_raise(
         backup_model or "?",
     )
     RetryStats.add_fallback()
-    return backup(*args, **kwargs)
+    started = time.monotonic()
+    try:
+        return backup(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - log every backup failure before re-raising
+        logger.error(
+            "LLM backup failed | primary={}/{} backup={}/{} status={} "
+            "error_type={} error={} elapsed={:.1f}s",
+            provider or "?",
+            model or "?",
+            backup_provider or "?",
+            backup_model or "?",
+            getattr(exc, "status", None) or "?",
+            type(exc).__name__,
+            str(exc)[:200],
+            time.monotonic() - started,
+        )
+        raise

@@ -86,6 +86,25 @@ def test_an_entry_from_another_format_version_is_a_miss(tmp_path):
     assert cache.load(sha) is None
 
 
+def test_an_entry_from_layout_version_one_is_a_miss(tmp_path):
+    cache = IngestCache(tmp_path / "cp")
+    sha = "abc123"
+    path = cache.root / f"{cache_key(sha)}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "sha256": sha,
+                "doc": _document().model_dump(),
+                "glossary_terms": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cache.load(sha) is None
+
+
 def test_a_corrupt_entry_is_a_miss(tmp_path):
     cache = IngestCache(tmp_path / "cp")
     path = cache.root / f"{cache_key('abc123')}.json"

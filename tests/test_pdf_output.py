@@ -775,6 +775,45 @@ def test_a_cell_that_cannot_fit_keeps_its_source_text(tmp_path, unicode_font):
         assert "Đặc điểm" in text
 
 
+def test_a_cell_narrower_than_its_padding_keeps_its_source_text(tmp_path, unicode_font):
+    pymupdf = pytest.importorskip("pymupdf")
+    src = _table_pdf(tmp_path)
+    doc = load_document(src)
+    doc.blocks[0].meta["pdf"]["cells"][1][1][:4] = [312.0, 168.0, 315.0, 186.0]
+    texts = {0: TRANSLATED_TABLE}
+
+    stats = rebuild_pdf(src, doc, texts, tmp_path / "out.pdf", font_path=unicode_font)
+
+    assert stats.cells == 3 and stats.cells_kept == 0
+    assert stats.failures == []
+    with pymupdf.open(tmp_path / "out.pdf") as rebuilt:
+        text = rebuilt[0].get_text()
+        assert "Máy chủ" in text
+        assert "5" in text
+
+
+def test_a_collapsed_cell_is_not_redacted_by_an_overlapping_merged_cell(tmp_path, unicode_font):
+    pymupdf = pytest.importorskip("pymupdf")
+    src = _table_pdf(tmp_path)
+    doc = load_document(src)
+    cells = doc.blocks[0].meta["pdf"]["cells"]
+    cells[1][0][:4] = [72.0, 168.0, 382.0, 186.0]
+    cells[1][1][:4] = [312.0, 168.0, 315.0, 186.0]
+
+    stats = rebuild_pdf(
+        src, doc, {0: TRANSLATED_TABLE}, tmp_path / "out.pdf", font_path=unicode_font
+    )
+
+    assert stats.cells == 2 and stats.cells_kept == 0
+    assert stats.failures == []
+    with pymupdf.open(tmp_path / "out.pdf") as rebuilt:
+        text = rebuilt[0].get_text()
+        assert "Tính năng" in text
+        assert "Servers" in text
+        assert "5" in text
+        assert "Máy chủ" not in text
+
+
 def test_an_empty_source_cell_that_cannot_take_the_translation_is_not_a_failure(unicode_font):
     """A cell the source left empty has nothing to lose.
 

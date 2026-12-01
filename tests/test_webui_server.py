@@ -2018,6 +2018,178 @@ def test_the_report_tab_ends_the_run_in_numbers():
         assert rule in css, rule
 
 
+def test_the_report_tracks_the_current_attempt_instead_of_the_old_verdict():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "webui" / "static" / "app.js"
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the report helpers")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const js = fs.readFileSync(process.argv[1], "utf8");
+const section = (from, to) => {
+  const start = js.indexOf(from);
+  const end = js.indexOf(to, start);
+  if (start < 0 || end < 0) throw new Error(`Missing section: ${from}`);
+  return js.slice(start, end);
+};
+const context = {
+  state: { events: [] },
+  chunkStates: () => Array.from({ length: 447 }, (_, index) => ({
+    state: index < 445 ? "ok" : index < 447 ? "running" : "wait",
+  })),
+  chunkTotals: () => new Map(),
+  cumulativeTotals: () => ({
+    attempts: 2,
+    tokens: { sent: 0, received: 0, cached: 0 },
+    retries: 7,
+    verify_skipped: 0,
+    duration_ms: 0,
+  }),
+  attemptStart: () => 0,
+  attemptTotals: () => ({ ms: 0, attempts: 2, hasSegments: true }),
+  resumeInfo: () => ({ resumed: 444 }),
+  isFinal: (status) => ["done", "failed", "stopped"].includes(status),
+  formatCount: (value) => String(value),
+  STATUS_WORDS: { running: "đang chạy" },
+};
+vm.runInNewContext(
+  section("function chunksDone(", "\n/* ------------------------------------------------------------------ chunks */") +
+  section("function currentAttemptEnd(", "/* What the events already say about each chunk") +
+  section("function reportFor(", "/* The consistency pass's tally") +
+  section("function consistencyText(", "function reportFacts(") +
+  section("function reportFacts(", "function reportTable("),
+  context,
+);
+const oldEnd = {
+  type: "run_end",
+  exit_code: 1,
+  completion: {
+    expected: 447,
+    verified: 436,
+    incomplete: Array.from({ length: 11 }, () => ({ chunk: "chunk-000", reason: "old" })),
+  },
+};
+context.state.events = [
+  oldEnd,
+  { type: "resume", resumed_chunks: 444, checkpoint_usable: true, ts: 2 },
+  { type: "run_start", ts: 3 },
+];
+const running = context.reportFor({ run: { status: "running", chunks: 447 } });
+const runningFacts = Object.fromEntries(context.reportFacts(running));
+context.state.events.push({ type: "chunk_checkpoint", chunk_id: "chunk-108", status: "ok" });
+const progressed = context.reportFor({ run: { status: "running", chunks: 447 } });
+const progressedFacts = Object.fromEntries(context.reportFacts(progressed));
+const currentEnd = {
+  type: "run_end",
+  exit_code: 2,
+  completion: {
+    expected: 447,
+    verified: 445,
+    incomplete: Array.from({ length: 2 }, () => ({ chunk: "chunk-000", reason: "current" })),
+  },
+};
+context.state.events.push(currentEnd);
+const finished = context.reportFor({ run: { status: "failed", chunks: 447 } });
+const finishedFacts = Object.fromEntries(context.reportFacts(finished));
+console.log(JSON.stringify({
+  currentEndBefore: running.end,
+  chunkBefore: runningFacts.Chunk,
+  hasStaleVerdict: Object.prototype.hasOwnProperty.call(runningFacts, "Hoàn tất"),
+  chunkAfter: progressedFacts.Chunk,
+  currentEndAfter: finished.end === currentEnd,
+  finalVerdict: finishedFacts["Hoàn tất"],
+  removedLabels: [
+    "Lượt trước",
+    "Lượt thử lại của nhà cung cấp",
+    "Số chunk",
+    "Dùng lại checkpoint",
+    "Kết thúc",
+  ].filter((label) => Object.prototype.hasOwnProperty.call(finishedFacts, label)),
+  statusLabel: finishedFacts["Trạng thái"],
+}));
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == {
+        "currentEndBefore": None,
+        "chunkBefore": "444/447 có checkpoint · còn 3 chưa checkpoint · 2 đang dịch",
+        "hasStaleVerdict": False,
+        "chunkAfter": "445/447 có checkpoint · còn 2 chưa checkpoint · 2 đang dịch",
+        "currentEndAfter": True,
+        "finalVerdict": "445/447 chunk có checkpoint xác minh · còn 2 chưa xong",
+        "removedLabels": [],
+        "statusLabel": "chưa đầy đủ (mã thoát 2)",
+    }
+
+
+def test_progress_counts_only_chunks_with_checkpoints():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "webui" / "static" / "app.js"
+    js = path.read_text(encoding="utf-8")
+    assert 'fill.style.width = `${percent}%`;' in js
+    assert 'String(percent)' in js
+    assert "const done = Math.min(total, eventDone);" in js
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the progress helper")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const js = fs.readFileSync(process.argv[1], "utf8");
+const start = js.indexOf("function chunksDone(");
+const end = js.indexOf("\n/* ------------------------------------------------------------------ chunks */", start);
+const context = {};
+vm.runInNewContext(js.slice(start, end), context);
+const resume = { type: "resume", resumed_chunks: 0, checkpoint_usable: true };
+const failed = { type: "step", chunk_id: "chunk-000", status: "fail" };
+const translated = { type: "step", chunk_id: "chunk-001", status: "ok" };
+const checkpointed = { type: "chunk_checkpoint", chunk_id: "chunk-000", status: "ok" };
+const resumed = { type: "resume", resumed_chunks: 436, checkpoint_usable: true };
+const oldCheckpoint = { type: "chunk_checkpoint", chunk_id: "chunk-000", status: "ok" };
+const newCheckpoint = { type: "chunk_checkpoint", chunk_id: "chunk-001", status: "ok" };
+const endRun = { type: "run_end", completion: { verified: 435 } };
+console.log(JSON.stringify({
+  stepsOnly: context.chunksDone([resume, failed, translated]),
+  oneCheckpoint: context.chunksDone([resume, failed, translated, checkpointed]),
+  resumed: context.chunksDone([oldCheckpoint, resumed, newCheckpoint]),
+  finalVerdict: context.chunksDone([oldCheckpoint, resumed, newCheckpoint, endRun]),
+  disabled: context.chunksDone([
+    { type: "resume", resumed_chunks: 0, checkpoint_usable: false },
+    checkpointed,
+    { type: "run_end", completion: { verified: 1 } },
+  ]),
+}));
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == {
+        "stepsOnly": 0,
+        "oneCheckpoint": 1,
+        "resumed": 437,
+        "finalVerdict": 435,
+        "disabled": 0,
+    }
+
+
 def test_a_running_run_reports_the_work_it_is_on():
     """The line under the bar says what the run is doing now, whatever brought
     it here: a resumed run is a run, and holding that line on the resume itself
@@ -2050,6 +2222,301 @@ def test_a_resume_that_replayed_nothing_does_not_claim_a_mismatch():
     # Both places that report a resume that replayed nothing share one wording,
     # so the progress line and the notice can never drift apart.
     assert js.count("resumeNotice(") >= 3  # the definition plus its callers
+
+
+def test_reload_does_not_replay_an_old_resume_notice():
+    """Opening a run replays its history; only a resume that arrives while the
+    page is watching should raise the transient notice."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "webui" / "static" / "app.js"
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the polling helpers")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const js = fs.readFileSync(process.argv[1], "utf8");
+const section = (from, to) => {
+  const start = js.indexOf(from);
+  const end = js.indexOf(to, start);
+  if (start < 0 || end < 0) throw new Error(`Missing section: ${from}`);
+  return js.slice(start, end);
+};
+const payloads = [
+  {
+    events: [
+      { type: "run_start", ts: 1 },
+      { type: "resume", resume_requested: true, resumed_chunks: 0, checkpoint_usable: true, ts: 2 },
+      { type: "chunk_checkpoint", chunk_id: "chunk-001", status: "ok", ts: 3 },
+    ],
+    next: 3, status: "running", has_events: true, malformed: 0,
+  },
+  {
+    events: [
+      { type: "run_start", ts: 4 },
+      { type: "resume", resume_requested: true, resumed_chunks: 0, checkpoint_usable: true, ts: 5 },
+    ],
+    next: 5, status: "running", has_events: true, malformed: 0,
+  },
+  { events: [], next: 5, status: "running", has_events: true, malformed: 0 },
+];
+const banners = [];
+const context = {
+  state: {
+    open: "run-1", detail: null, events: [], next: 0, seenStatus: "running",
+    hadEvents: false, resumeSeen: 0,
+  },
+  api: async () => payloads.shift(),
+  clearTimeout: () => {},
+  setTimeout: () => 1,
+  POLL_MS: 1000,
+  refreshPartial: () => {},
+  noteRunStatus: () => {},
+  bannerActive: () => false,
+  renderBanner: (_kind, message) => banners.push(message),
+  resumeNotice: () => "resume notice",
+  STEP_WORDS: {},
+  displayChunkText: (value) => value,
+  displayChunkId: (value) => value,
+  isFinal: () => false,
+  renderProgress: () => {},
+  loadDetail: async () => {},
+  loadRuns: async () => {},
+};
+vm.runInNewContext(
+  section("function resumeInfo(", "/* When the newest attempt") +
+  section("function progressWord(", "/* ---------------------------------------------------------------- history */") +
+  section("async function pollRun(", "/* Stopping takes effect"),
+  context,
+);
+const stalePreviousAttempt = context.resumeInfo([
+  { type: "resume", resume_requested: true, resumed_chunks: 0, ts: 1 },
+  { type: "run_start", ts: 2 },
+  { type: "chunk_checkpoint", chunk_id: "chunk-001", ts: 3 },
+]);
+(async () => {
+  await context.pollRun("run-1");
+  const afterHistory = banners.length;
+  const historyInfo = context.resumeInfo(context.state.events);
+  const afterHistoryProgress = context.progressWord(
+    { status: "running" },
+    context.state.events[context.state.events.length - 1],
+    historyInfo,
+  );
+  await context.pollRun("run-1");
+  const afterLiveResume = banners.length;
+  await context.pollRun("run-1");
+  console.log(JSON.stringify({
+    stalePreviousAttempt: stalePreviousAttempt === null,
+    afterHistory,
+    afterHistoryProgress,
+    afterLiveResume,
+    afterEmptyPoll: banners.length,
+  }));
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == {
+        "stalePreviousAttempt": True,
+        "afterHistory": 0,
+        "afterHistoryProgress": "Đang chuẩn bị…",
+        "afterLiveResume": 1,
+        "afterEmptyPoll": 1,
+    }
+
+
+def test_opening_a_run_hides_stale_detail_until_its_detail_loads():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "webui" / "static" / "app.js"
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the loading helpers")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const js = fs.readFileSync(process.argv[1], "utf8");
+const section = (from, to) => {
+  const start = js.indexOf(from);
+  const end = js.indexOf(to, start);
+  if (start < 0 || end < 0) throw new Error(`Missing section: ${from}`);
+  return js.slice(start, end);
+};
+const job = { hidden: false };
+let resolveDetail;
+const detailPromise = new Promise((resolve) => { resolveDetail = resolve; });
+const context = {
+  state: {
+    open: "run-0", detail: { run: { run_id: "run-0" } }, events: [], next: 0,
+    seenStatus: null, hadEvents: false, resumeSeen: 0, resumeHistoryLoaded: false,
+    panesFor: "run-0", source: "done", target: "done",
+    scroll: { source: 10, target: 20 },
+    partialText: "old", partialPieces: 1, partialDone: 0,
+    sourceText: "old", targetText: "old", sourceNote: "old", targetNote: "old",
+    follow: true, chunkFilter: "all", chunkOpen: null, chunkInfo: {},
+    find: { query: "old", total: 1, active: 0 },
+    timer: null, listTimer: null, eventsLoaded: true,
+  },
+  api: () => detailPromise,
+  byId: (id) => id === "job" ? job : { value: "old" },
+  show: (node, visible) => { node.hidden = !visible; return node; },
+  clearTimeout: () => {},
+  hideBanner: () => {},
+  resetLog: () => {},
+  renderJobs: () => {},
+  renderJob: () => {},
+  renderProgress: () => {},
+  renderPanes: () => {},
+  restoreScroll: () => {},
+  refreshPartial: () => {},
+  isFinal: () => true,
+  pollRun: () => {},
+};
+vm.runInNewContext(
+  section("async function loadDetail(", "async function openJob(") +
+  section("async function openJob(", "async function pollRun("),
+  context,
+);
+(async () => {
+  const opening = context.openJob("run-1");
+  const hiddenDuringLoad = job.hidden;
+  job.hidden = true;
+  resolveDetail({ run: { run_id: "run-1", status: "done", file: "doc.pdf" } });
+  await opening;
+  console.log(JSON.stringify({ hiddenDuringLoad, hiddenAfterLoad: job.hidden }));
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == {
+        "hiddenDuringLoad": True,
+        "hiddenAfterLoad": False,
+    }
+
+
+def test_history_problems_wait_for_the_first_events_response():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "webui" / "static" / "app.js"
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to execute the history helpers")
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const js = fs.readFileSync(process.argv[1], "utf8");
+const section = (from, to) => {
+  const start = js.indexOf(from);
+  const end = js.indexOf(to, start);
+  if (start < 0 || end < 0) throw new Error(`Missing section: ${from}`);
+  return js.slice(start, end);
+};
+const list = {
+  rows: [], scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+  append(entry) { this.rows.push(entry); },
+};
+const conclusions = [];
+const context = {
+  state: {
+    open: "run-1",
+    detail: {
+      run: { status: "done", exit_code: 0 },
+      problems: [{
+        step: "assemble_output", chunk_id: "chunk-1", cause: "unknown", message: "old failure",
+      }],
+    },
+    events: [], next: 0, seenStatus: "done", hadEvents: false,
+    resumeSeen: 0, resumeHistoryLoaded: true, eventsLoaded: false,
+    logged: 0, loggedProblems: new Set(), conclusionKey: "", timer: null,
+  },
+  api: async () => ({
+    events: [], next: 0, status: "done", exit_code: 0, has_events: false, malformed: 0,
+  }),
+  byId: (id) => id === "history" ? list : {},
+  clearTimeout: () => {},
+  setTimeout: () => 1,
+  POLL_MS: 1000,
+  refreshPartial: () => {},
+  noteRunStatus: () => {},
+  resumeInfo: () => null,
+  bannerActive: () => false,
+  renderBanner: () => {},
+  isFinal: () => true,
+  loadRuns: async () => {},
+  loadDetail: async () => {},
+  loggedProblemKeys: () => new Set(),
+  logEntry: () => null,
+  logRow: (entry) => entry,
+  renderConclusion: () => conclusions.push(true),
+  STEP_WORDS: { assemble_output: "ghép kết quả" },
+  CAUSE_WORDS: { unknown: "không rõ" },
+  displayChunkId: (value) => value,
+  displayChunkText: (value) => value,
+};
+context.renderProgress = () => context.renderLog();
+vm.runInNewContext(
+  section("function renderLog(", "/* ----------------------------------------------------------------- report */") +
+  section("async function pollRun(", "/* Stopping takes effect"),
+  context,
+);
+(async () => {
+  context.renderLog();
+  const rowsBeforePoll = list.rows.length;
+  const conclusionsBeforePoll = conclusions.length;
+  await context.pollRun("run-1");
+  console.log(JSON.stringify({
+    rowsBeforePoll,
+    rowsAfterPoll: list.rows.length,
+    conclusionsBeforePoll,
+    conclusionsAfterPoll: conclusions.length,
+    eventsLoadedAfterPoll: Boolean(context.state.eventsLoaded),
+  }));
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert json.loads(result.stdout) == {
+        "rowsBeforePoll": 0,
+        "rowsAfterPoll": 1,
+        "conclusionsBeforePoll": 0,
+        "conclusionsAfterPoll": 1,
+        "eventsLoadedAfterPoll": True,
+    }
 
 
 def test_app_js_covers_the_steps_the_page_promises():
@@ -2272,11 +2739,10 @@ def test_the_rail_is_a_few_phases_and_ticks_them_as_the_run_moves_on():
 
 
 def test_the_run_settings_moved_from_the_title_to_the_report():
-    """What a run was asked to do — the language pair, the chunk
-    count, when it started — sat in a row of chips under the title, competing
-    with the badge and the controls for the same corner and saying nothing about
-    the translation being read. Those are facts about the translation, so they
-    are listed with the rest of the run's figures in the report tab."""
+    """What a run was asked to do — when it started — sat in a row of chips
+    under the title, competing with the badge and the controls for the same
+    corner and saying nothing about the translation being read. That fact is
+    listed with the rest of the run's figures in the report tab."""
     from pathlib import Path
 
     js = (Path(__file__).resolve().parents[1] / "webui" / "static" / "app.js").read_text(
@@ -2287,11 +2753,11 @@ def test_the_run_settings_moved_from_the_title_to_the_report():
     assert 'element("span", "tag", tag)' not in js
     # The pair is fixed, so the report keeps the facts that vary.
     assert '["Cặp ngôn ngữ"' not in js
-    for label in ('["Số chunk"', '["Bắt đầu"'):
-        assert label in js, label
-    # Listed before the verdict, so the report still ends on how the run went.
+    assert '["Bắt đầu"' in js
+    # Listed before the status, so the report still ends on how the run went.
     facts = js[js.index("function reportFacts(report)") : js.index("function reportTable")]
-    assert facts.index('["Số chunk"') < facts.index('"Kết thúc"')
+    assert '["Số chunk"' not in facts
+    assert facts.index('["Bắt đầu"') < facts.index('"Trạng thái"')
 
 
 def test_the_running_clock_sums_each_attempt_instead_of_counting_idle_days():
@@ -2521,28 +2987,33 @@ def test_a_fresh_run_does_not_claim_it_resumed_anything():
     assert "resumed_chunks=result.resumed_chunks" in record, record
 
 
-def test_the_log_offers_the_two_moves_a_long_run_needs():
-    """After the log redesign, the two controls that make it usable.
-
-    A 76-chunk run writes hundreds of lines around the few that explain it:
-    \"show only failures\" and \"go to the first failure\" are the two moves a
-    reader always needs, and the conclusion's chunk table points back into the
-    log for the same reason.
-    """
+def test_the_log_has_no_failure_filter_controls():
+    """The history stays a plain log, while conclusion links still navigate it."""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
     html = call(repo_api(), "GET", "/static/index.html").body.decode("utf-8")
-    assert 'id="log-fails"' in html
-    assert 'id="log-first-fail"' in html
+    for marker in (
+        'id="log-fails"',
+        'id="log-first-fail"',
+        'class="log-tools"',
+        "Chỉ dòng lỗi",
+        "Tới lỗi đầu tiên",
+    ):
+        assert marker not in html
     js = (root / "webui" / "static" / "app.js").read_text(encoding="utf-8")
-    assert "function applyLogFilter()" in js
-    assert "function jumpToFirstFailure()" in js
+    for marker in (
+        "logFails",
+        "applyLogFilter",
+        "jumpToFirstFailure",
+        'byId("log-fails")',
+        'byId("log-first-fail")',
+    ):
+        assert marker not in js
     assert "conclusion-chunk" in js
     css = (root / "webui" / "static" / "app.css").read_text(encoding="utf-8")
-    assert ".log-tools" in css
-    # `hidden` has to beat `.log-line { display: grid }` or the filter does nothing.
-    assert ".log-line[hidden]" in css
+    assert ".log-tools" not in css
+    assert ".log-line[hidden]" not in css
 
 
 def test_the_library_says_why_a_run_is_not_done():

@@ -804,6 +804,32 @@ def _inside_any(
     )
 
 
+def _subtract_boxes(
+    box: tuple[float, float, float, float],
+    cuts: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Split *box* around rectangles that must remain untouched."""
+    parts = [box]
+    for cut in cuts:
+        remaining: list[tuple[float, float, float, float]] = []
+        for part in parts:
+            x0, top = max(part[0], cut[0]), max(part[1], cut[1])
+            x1, bottom = min(part[2], cut[2]), min(part[3], cut[3])
+            if x0 >= x1 or top >= bottom:
+                remaining.append(part)
+                continue
+            if part[0] < x0:
+                remaining.append((part[0], part[1], x0, part[3]))
+            if x1 < part[2]:
+                remaining.append((x1, part[1], part[2], part[3]))
+            if part[1] < top:
+                remaining.append((x0, part[1], x1, top))
+            if bottom < part[3]:
+                remaining.append((x0, bottom, x1, part[3]))
+        parts = remaining
+    return parts
+
+
 #: Most room, in points, between a merged block and the box that covers it.
 #: Its translation is printed *there*, so a block further down the page is not
 #: part of that sentence and must not be cleared with it. One blank line's
@@ -931,6 +957,20 @@ def _table_placements(
     page = int((geo.get("rects") or [(0,)])[0][0])
     already = printed.get(page, [])
     claimed: list[tuple[float, float, float, float]] = []
+    collapsed: list[tuple[float, float, float, float]] = []
+    protected: list[tuple[float, float, float, float]] = []
+    for boxes in cells:
+        for cell in boxes:
+            if cell is None:
+                continue
+            x0, top, x1, bottom, pad, size = cell[:6]
+            box = (float(x0), float(top), float(x1), float(bottom))
+            if box[2] - box[0] <= 2 * pad or box[3] - box[1] <= 2 * pad:
+                margin = max(float(size or 0.0), float(pad or 0.0), 6.0)
+                collapsed.append(box)
+                protected.append(
+                    (box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin)
+                )
     source = _markdown_cells(block.text)
     items: list[_Placement] = []
     for row_index, (row, boxes) in enumerate(zip(rows, cells, strict=True)):
@@ -942,13 +982,30 @@ def _table_placements(
                 continue
             x0, top, x1, bottom, pad, size, align, bold, italic = cell
             box = (float(x0), float(top), float(x1), float(bottom))
+            inner = (x0 + pad, top + pad, x1 - pad, bottom - pad)
+            if inner[2] <= inner[0] or inner[3] <= inner[1]:
+                continue  # padding consumed a sliver cell: keep its source text
+            if any(
+                box[0] <= (keep[0] + keep[2]) / 2 <= box[2]
+                and box[1] <= (keep[1] + keep[3]) / 2 <= box[3]
+                for keep in collapsed
+            ):
+                continue  # a merged cell would remove the collapsed cell's source
+            redact = _subtract_boxes(box, protected)
+            inner_parts = _subtract_boxes(inner, protected)
+            if not redact or not inner_parts:
+                continue
+            inner = max(
+                inner_parts,
+                key=lambda part: (part[2] - part[0]) * (part[3] - part[1]),
+            )
             if _inside_any(box, claimed) or _inside_any(box, already):
                 continue  # a merged cell reported twice: print it once
             claimed.append(box)
             item = _Placement(
                 page=page,
-                redact=[box],
-                box=(x0 + pad, top + pad, x1 - pad, bottom - pad),
+                redact=redact,
+                box=inner,
                 source_box=box,
                 size=max(float(size or 0.0), 6.0),
                 text=text,
@@ -2302,7 +2359,8 @@ def rebuild_pdf(
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    document.save(str(out), garbage=4, deflate=True)
+    # Stream-level deduplication turns large rebuilds into hours-long scans.
+    document.save(str(out), garbage=2, deflate=True)
     document.close()
     logger.info(
         "PDF rebuild: {} block(s) placed ({} cell(s) translated, {} kept in source), "

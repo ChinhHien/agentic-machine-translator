@@ -34,7 +34,7 @@ from polyglot_lc.segment.glossary import GlossaryTerm
 
 #: Bumped when the payload's layout changes; an older entry is then ignored
 #: rather than half-read.
-INGEST_CACHE_VERSION = 1
+INGEST_CACHE_VERSION = 2
 
 #: Directory name under the checkpoint root, so a job's cache shares its life.
 CACHE_DIRNAME = ".ingest"

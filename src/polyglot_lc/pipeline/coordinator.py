@@ -33,7 +33,7 @@ import hashlib
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -113,7 +113,7 @@ from polyglot_lc.skillopt.optimizer import SkillOptimizer
 from polyglot_lc.skillopt.skill_store import SkillStore
 from polyglot_lc.ui.events import EventSink
 from polyglot_lc.ui.simple import SimpleUI
-from polyglot_lc.ui.trace import plan_hash
+from polyglot_lc.ui.trace import cause_for, plan_hash
 
 #: How often a chunk that is waiting to be run again checks whether the run was
 #: stopped, so an unbounded wait is still interruptible.
@@ -210,6 +210,9 @@ class PipelineResult:
     #: Kept separately from ``resumed_chunks``: those words are not this
     #: attempt's work and must not read as if they were.
     reused_foreign: int = 0
+    #: Verified chunks adopted from an older skill-specific checkpoint key for
+    #: this same document, model, endpoint, chunking, glossary and verify policy.
+    reused_prior_skill: int = 0
     #: How many inconsistencies the pass found across chunks — the count is of
     #: *drifts*, not of terms the pass inspected (that is ``checked_terms``).
     consistency_inconsistencies: int = 0
@@ -385,6 +388,7 @@ class TranslationPipeline:
         checkpoint_dir: str | Path | None = None,
         output_format: str | None = None,
         reuse_foreign: bool = True,
+        resume_exclude: Collection[str] | None = None,
     ) -> PipelineResult:
         """Translate *file_path* from *src* to *tgt*; returns a report."""
         result = PipelineResult()
@@ -403,6 +407,7 @@ class TranslationPipeline:
                     checkpoint_dir=checkpoint_dir or self.app.checkpoint_dir,
                     output_format=output_format or self.app.output_format,
                     reuse_foreign=reuse_foreign,
+                    resume_exclude=resume_exclude,
                 )
             except ConfigError as exc:
                 ui.add_error(str(exc))
@@ -466,6 +471,16 @@ class TranslationPipeline:
         )
         if result.checkpoint_store is not None and result.doc_key:
             result.checkpoint_store.save_stats(result.doc_key, result.cumulative)
+            if result.expected_chunks and not result.fatal_error:
+                result.checkpoint_store.save_completion(
+                    result.doc_key,
+                    {
+                        "expected_chunks": result.expected_chunks,
+                        "verified_chunks": result.verified_chunks,
+                        "incomplete_chunks": result.incomplete_chunks,
+                        "ts": time.time(),
+                    },
+                )
         # "Failed" is a verdict on the deliverable, not on the road to it: a run
         # that waited out a provider outage and translated every chunk is done.
         # It reads as failed only when a chunk has no translation or the run
@@ -529,6 +544,7 @@ class TranslationPipeline:
             fatal_error=result.fatal_error,
             resumed_chunks=result.resumed_chunks,
             reused_foreign=result.reused_foreign,
+            reused_prior_skill=result.reused_prior_skill,
             plan_reused=result.plan_reused,
             # The consistency pass's own tally, on the record a reader opens
             # first: chunk left drifting and patch refused were only ever
@@ -1077,8 +1093,17 @@ class TranslationPipeline:
             # never has to translate the chunk again. A partial one that
             # failed the coverage check is kept out of the checkpoint so a
             # later --resume can still recover the words it never got.
-            if store is not None and store.usable and not kept_partial:
-                store.put(doc_key, self._to_checkpoint(chunk, out))
+            if (
+                store is not None
+                and store.usable
+                and not kept_partial
+                and store.put(doc_key, self._to_checkpoint(chunk, out))
+            ):
+                self.sink.record(
+                    type="chunk_checkpoint",
+                    chunk_id=chunk.id,
+                    status="ok",
+                )
             if (
                 ctx is not None
                 and not out.get("verify_unavailable")
@@ -1372,6 +1397,85 @@ class TranslationPipeline:
         )
         return report
 
+    @staticmethod
+    def _completion_ids(completion: dict[str, Any]) -> set[str]:
+        raw = completion.get("incomplete_chunks")
+        if not isinstance(raw, list):
+            return set()
+        out: set[str] = set()
+        for item in raw:
+            chunk_id = item.get("chunk", "") if isinstance(item, dict) else item
+            if isinstance(chunk_id, str) and chunk_id:
+                out.add(chunk_id)
+        return out
+
+    @staticmethod
+    def _prior_checkpoint_keys(
+        store: CheckpointStore,
+        file_path: str | Path,
+        *,
+        src: str,
+        tgt: str,
+        model: str,
+        chunk_hashes: list[str],
+        glossary: str,
+        skip_llm_verify: bool,
+        base_url: str,
+        current_key: str,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Checkpoint keys for this exact job under an older skill, newest first.
+
+        Recomputing the candidate key with today's non-skill identity is the
+        compatibility check: a changed file, model, endpoint, chunking, glossary
+        or verification policy cannot match even when its metadata looks similar.
+        """
+        try:
+            directories = list(store.root.iterdir())
+        except OSError:
+            return []
+        compatible: list[tuple[float, str, dict[str, Any]]] = []
+        for directory in directories:
+            key = directory.name
+            if key == current_key or len(key) != 16 or any(c not in "0123456789abcdef" for c in key):
+                continue
+            if not directory.is_dir():
+                continue
+            meta = store.load_meta(key)
+            if (
+                str(meta.get("src", "")) != src
+                or str(meta.get("tgt", "")) != tgt
+                or str(meta.get("model", "")) != model
+                or str(meta.get("chunks", "")) != str(len(chunk_hashes))
+            ):
+                continue
+            plan = meta.get("plan")
+            plan = plan if isinstance(plan, dict) else {}
+            if "skill_id" not in meta and "skill_id" not in plan:
+                continue
+            skill_id = str(meta.get("skill_id", plan.get("skill_id", "")) or "")
+            skill_applied = bool(meta.get("skill_applied", plan.get("skill_applied", False)))
+            candidate_key = CheckpointStore.doc_key(
+                file_path,
+                src=src,
+                tgt=tgt,
+                model=model,
+                chunk_hashes=chunk_hashes,
+                glossary=glossary,
+                skip_llm_verify=skip_llm_verify,
+                base_url=base_url,
+                skill_id=skill_id,
+                skill_applied=skill_applied,
+            )
+            if candidate_key != key:
+                continue
+            try:
+                modified = directory.stat().st_mtime
+            except OSError:
+                modified = 0.0
+            compatible.append((modified, key, meta))
+        compatible.sort(reverse=True)
+        return [(key, meta) for _modified, key, meta in compatible]
+
     def _run_inner(
         self,
         file_path: str | Path,
@@ -1385,6 +1489,7 @@ class TranslationPipeline:
         checkpoint_dir: str | Path | None = None,
         output_format: str = "md",
         reuse_foreign: bool = True,
+        resume_exclude: Collection[str] | None = None,
     ) -> PipelineResult:
         app = self.app
         fmt = (output_format or "md").strip().lower()
@@ -1542,12 +1647,13 @@ class TranslationPipeline:
         glossary_fingerprint = "\n".join(
             f"{term}\t{target}" for term, target in sorted(core_glossary.items())
         )
+        chunk_hashes = [c.hash() for c in chunks]
         doc_key = CheckpointStore.doc_key(
             file_path,
             src=src,
             tgt=tgt,
             model=translator_cfg.model,
-            chunk_hashes=[c.hash() for c in chunks],
+            chunk_hashes=chunk_hashes,
             glossary=glossary_fingerprint,
             skip_llm_verify=app.fast_path_skip_llm_verify,
             base_url=translator_cfg.base_url,
@@ -1577,7 +1683,7 @@ class TranslationPipeline:
             file_path,
             src=src,
             tgt=tgt,
-            chunk_hashes=[c.hash() for c in chunks],
+            chunk_hashes=chunk_hashes,
             glossary=glossary_fingerprint,
             skip_llm_verify=app.fast_path_skip_llm_verify,
             skill_id=result.skill_id,
@@ -1587,9 +1693,6 @@ class TranslationPipeline:
             store.clear(doc_key)
         previous_meta = store.load_meta(doc_key) if resume else {}
         previous_stats = store.load_stats(doc_key) if resume else {}
-        # Hand the prior counters and the checkpoint location to the run-end
-        # recorder: it writes the merged totals after this attempt finishes.
-        result.previous_stats = previous_stats
         result.checkpoint_store = store if store.usable else None
         result.doc_key = doc_key
         chunk_states: list[Any] = [None] * len(chunks)
@@ -1607,6 +1710,61 @@ class TranslationPipeline:
                         continue
                     chunk_states[i] = self._from_checkpoint(chunk, checkpoint)
                     ui.advance()
+
+        prior_keys: list[tuple[str, dict[str, Any]]] = []
+        reused_prior_skill = 0
+        if resume and store.usable and any(state is None for state in chunk_states):
+            prior_keys = self._prior_checkpoint_keys(
+                store,
+                file_path,
+                src=src,
+                tgt=tgt,
+                model=translator_cfg.model,
+                chunk_hashes=chunk_hashes,
+                glossary=glossary_fingerprint,
+                skip_llm_verify=app.fast_path_skip_llm_verify,
+                base_url=translator_cfg.base_url,
+                current_key=doc_key,
+            )
+            legacy_excluded = {
+                chunk_id
+                for value in resume_exclude or ()
+                for chunk_id in str(value).split(",")
+                if chunk_id
+            }
+            if prior_keys:
+                latest_key, latest_meta = prior_keys[0]
+                legacy_excluded.update(
+                    self._completion_ids(store.load_completion(latest_key))
+                )
+                if not previous_meta:
+                    previous_meta = latest_meta
+                if not previous_stats:
+                    previous_stats = store.load_stats(latest_key)
+            for prior_key, _meta in prior_keys:
+                excluded = legacy_excluded | self._completion_ids(
+                    store.load_completion(prior_key)
+                )
+                for i, chunk in enumerate(chunks):
+                    if chunk_states[i] is not None or chunk.id in excluded:
+                        continue
+                    checkpoint = store.get(prior_key, chunk.id, chunk.hash())
+                    if checkpoint is None or not checkpoint.translated.strip():
+                        continue
+                    chunk_states[i] = self._from_checkpoint(chunk, checkpoint)
+                    store.put(doc_key, checkpoint, bank=False)
+                    ui.advance()
+                    reused_prior_skill += 1
+            if reused_prior_skill:
+                logger.info(
+                    "Resume adopted {} verified chunk(s) from an older skill checkpoint",
+                    reused_prior_skill,
+                )
+        result.reused_prior_skill = reused_prior_skill
+        # Hand the prior counters and the checkpoint location to the run-end
+        # recorder: it writes the merged totals after this attempt finishes.
+        result.previous_stats = previous_stats
+
         reused_foreign = 0
         if resume and store.usable and reuse_foreign:
             for i, chunk in enumerate(chunks):
@@ -1647,6 +1805,7 @@ class TranslationPipeline:
             resume_requested=bool(resume),
             resumed_chunks=result.resumed_chunks,
             reused_foreign=result.reused_foreign,
+            reused_prior_skill=result.reused_prior_skill,
             checkpoint_usable=bool(store.usable),
         )
 
@@ -1722,6 +1881,8 @@ class TranslationPipeline:
                     "tgt": tgt,
                     "model": translator_cfg.model,
                     "chunks": len(chunks),
+                    "skill_id": result.skill_id,
+                    "skill_applied": result.skill_applied,
                     "strategy": plan.strategy,
                     "summary": plan.summary,
                     "planner_used_llm": plan.used_llm,
@@ -1814,29 +1975,15 @@ class TranslationPipeline:
                 last_partial_generation = generation
 
         # ---- preflight ----
-        # A wrong key, a model that does not exist, an endpoint that is down:
-        # each used to surface at the chunk that happened to hit it, after the
-        # plan and dozens of translations were paid for (chunk-073 discovered a
-        # bad model name). Three short calls buy that answer before the run
-        # spends anything real.
+        # Keep the endpoint canary out of the WebUI: it is an early diagnostic,
+        # not a pipeline phase. A failure is logged and the real agent calls
+        # still get their normal retries and error reporting.
         if pending and app.preflight:
             from polyglot_lc.pipeline.preflight import run_preflight
 
-            with ui.step("preflight") as _:
-                check = run_preflight(self.agent_configs)
-            self.sink.record(
-                type="step",
-                step="preflight",
-                status="ok" if check.ok else "fail",
-                error=check.summary(),
-                checks=check.as_dicts(),
-            )
+            check = run_preflight(self.agent_configs)
             if not check.ok:
-                result.chunks_failed = len(chunks)
-                result.fatal_error = check.summary()
-                ui.add_error(check.summary())
-                logger.error("Preflight failed; no chunk was translated | {}", check.summary())
-                return result
+                logger.warning("Preflight failed; continuing | {}", check.summary())
 
         t0 = time.monotonic()
         try:
@@ -1992,12 +2139,29 @@ class TranslationPipeline:
                         pdf_error = "rebuild produced no PDF file"
                     result.pdf_failures = list(stats.failures)
                     for failure in stats.failures[:5]:
-                        ui.add_error(f"pdf rebuild: {failure}")
+                        message = f"pdf rebuild: {failure}"
+                        ui.add_error(message)
+                        ui.sink.record(
+                            type="error", step="assemble_output", cause="unknown", message=message
+                        )
+                    if not pdf_ok:
+                        message = f"PDF rebuild failed: {pdf_error or 'no output file'}"
+                        ui.add_error(message)
+                        ui.sink.record(
+                            type="error", step="assemble_output", cause="unknown", message=message
+                        )
                 except Exception as exc:
                     # not discard a finished translation; the Markdown still is.
                     pdf_ok = False
                     pdf_error = f"{type(exc).__name__}: {exc}"
-                    ui.add_error(f"PDF rebuild failed: {pdf_error}")
+                    message = f"PDF rebuild failed: {pdf_error}"
+                    ui.add_error(message)
+                    ui.sink.record(
+                        type="error",
+                        step="assemble_output",
+                        cause=cause_for(exc, step="assemble_output"),
+                        message=message,
+                    )
                     logger.warning("PDF rebuild failed: {}", exc)
             if want_pdf and not want_md and not pdf_ok:
                 # PDF was the only deliverable. Reporting the run as complete

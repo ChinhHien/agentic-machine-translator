@@ -13,6 +13,7 @@ from polyglot_lc.ingest.md import parse_markdown
 from polyglot_lc.ingest.model import Block, Document
 from polyglot_lc.ingest.pdf_layout import (
     _build_units,
+    _candidate_rows_boxes,
     _cell_text,
     _classify,
     _demote_continuation_headings,
@@ -30,6 +31,7 @@ from polyglot_lc.ingest.pdf_layout import (
     pages_to_markdown,
     render_markdown,
 )
+from polyglot_lc.ingest.pdf_tables import TableCandidate
 
 BODY = "ABCDEF+CMR12"
 MONO = "GHIJKL+CMTT12"
@@ -81,7 +83,7 @@ class _StubPage:
         # `layout` mirrors pdfplumber's signature; the stub ignores it.
         return self._lines
 
-    def find_tables(self) -> list:
+    def find_tables(self, table_settings=None, **settings) -> list:
         return self._tables
 
 
@@ -130,6 +132,26 @@ def _page(lines: list[dict], *, height: float = 0.0, tables: list | None = None)
 
 
 # --------------------------- word-gap reconstruction ------------------------
+def test_candidate_rows_boxes_clears_covered_cell_geometry():
+    merged = (40, 120, 300, 160)
+    candidate = TableCandidate(
+        page=0,
+        bbox=(40, 120, 500, 200),
+        rows=[["Feature", "Feature", "License"], ["Servers", "5", "5"]],
+        boxes=[
+            [merged, merged, (300, 120, 500, 160)],
+            [(40, 160, 300, 200), (300, 160, 400, 200), (400, 160, 500, 200)],
+        ],
+        spans=[[(1, 2), (0, 0), (1, 1)], [(1, 1), (1, 1), (1, 1)]],
+        score=0.9,
+        direction=0,
+    )
+    rows, boxes = _candidate_rows_boxes(candidate)
+    assert rows[0] == ["Feature", "", "License"]
+    assert boxes[0][0] == merged
+    assert boxes[0][1] is None
+
+
 def test_line_text_rebuilds_missing_spaces():
     """A TeX PDF emits no space glyphs; the gap between words is the evidence."""
     line = _line(["bestfor", "smallproblems", "and"], top=100.0)
@@ -251,7 +273,11 @@ def test_a_heading_that_reads_on_from_the_previous_heading_folds_into_it():
     """A bullet-open heading becomes a list item, and the title line that reads
     on from it (split across an oversized line or a page break) folds into it:
     one block survives, not two ``##`` headings."""
-    first = _Unit("heading", "## • Separating control selection from the controls, thereby allowing the", level=2)
+    first = _Unit(
+        "heading",
+        "## • Separating control selection from the controls, thereby allowing the",
+        level=2,
+    )
     first.rects = [(3, 72.0, 315.0, 520.0, 325.0)]
     tail = _Unit("heading", "## content to NIST SP 800-53B, Control Baselines;", level=2)
     tail.rects = [(3, 72.0, 327.7, 531.0, 342.6)]
@@ -525,7 +551,7 @@ def test_a_running_foot_is_not_glued_to_the_next_page_s_first_line():
     pages = [
         _page(
             [
-                _line(["Body", "text", "that", "ends"], top=520.0),
+                _line(["Body", "text", "that", "ends."], top=520.0),
                 _line(["7"], top=560.0, x0=375.0),
             ],
             height=595.0,
@@ -611,6 +637,24 @@ def test_table_is_emitted_as_markdown_and_not_repeated_as_prose():
                 "Not limited",
             ],
         ],
+        cells=[
+            [
+                (40.0, 120.0, 116.67, 160.0),
+                (116.67, 120.0, 193.34, 160.0),
+                (193.34, 120.0, 346.68, 160.0),
+                (193.34, 120.0, 346.68, 160.0),
+                (346.68, 120.0, 500.0, 160.0),
+                (346.68, 120.0, 500.0, 160.0),
+            ],
+            [
+                (40.0, 160.0, 116.67, 200.0),
+                (116.67, 160.0, 193.34, 200.0),
+                (193.34, 160.0, 270.01, 200.0),
+                (270.01, 160.0, 346.68, 200.0),
+                (346.68, 160.0, 423.34, 200.0),
+                (423.34, 160.0, 500.0, 200.0),
+            ],
+        ],
     )
     page = _page(
         [
@@ -622,8 +666,11 @@ def test_table_is_emitted_as_markdown_and_not_repeated_as_prose():
         tables=[table],
     )
     md = pages_to_markdown([page])
-    assert "| Feature | Description | LS | ST |" in md
-    assert "| Servers per system | Maximum number of servers per system | 5 | Not limited |" in md
+    assert "| Feature | Description | LS |  | ST |  |" in md
+    assert (
+        "| Servers per system | Maximum number of servers per system | 5 | 5 | "
+        "Not limited | Not limited |"
+    ) in md
     # The lines inside the table's box were replaced by the table, not doubled.
     assert "Servers per system Maximum number of servers" not in md
     assert "Intro paragraph." in md
@@ -772,8 +819,7 @@ def test_table_cell_boxes_line_up_with_the_markdown_matrix():
     assert doc.blocks[0].meta["pdf"]["kind"] == "table"
 
 
-def test_merged_columns_merge_their_boxes():
-    """A merged cell repeats its text in every column it spans; its box spans too."""
+def test_duplicate_columns_with_separate_boxes_stay_separate():
     table = _StubTable(
         bbox=(40.0, 120.0, 500.0, 200.0),
         rows=[["Feature", "LS", "LS"], ["Servers", "5", "5"]],
@@ -791,11 +837,31 @@ def test_merged_columns_merge_their_boxes():
         ],
     )
     rows, cells = _table_grid(table)
-    assert rows == [["Feature", "LS"], ["Servers", "5"]]
-    assert [row[1] for row in cells] == [
-        (300.0, 120.0, 500.0, 160.0),
-        (300.0, 160.0, 500.0, 200.0),
-    ]
+    assert rows == [["Feature", "LS", "LS"], ["Servers", "5", "5"]]
+    assert [len(row) for row in cells] == [3, 3]
+
+
+def test_merged_cell_uses_its_spanning_box_and_clears_covered_cell():
+    table = _StubTable(
+        bbox=(40.0, 120.0, 500.0, 200.0),
+        rows=[["Feature", "License", "License"], ["Servers", "5", "5"]],
+        cells=[
+            [
+                (40.0, 120.0, 300.0, 160.0),
+                (300.0, 120.0, 500.0, 160.0),
+                None,
+            ],
+            [
+                (40.0, 160.0, 300.0, 200.0),
+                (300.0, 160.0, 400.0, 200.0),
+                (400.0, 160.0, 500.0, 200.0),
+            ],
+        ],
+    )
+    rows, cells = _table_grid(table)
+    assert rows == [["Feature", "License", ""], ["Servers", "5", "5"]]
+    assert cells[0][1] == (300.0, 120.0, 500.0, 160.0)
+    assert cells[0][2] is None
 
 
 def test_cell_typography_comes_from_the_source_lines():

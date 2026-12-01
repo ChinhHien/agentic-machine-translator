@@ -50,7 +50,7 @@ def _key(
 # ------------------------------ store semantics -----------------------------
 def test_put_get_roundtrip_preserves_fields(tmp_path):
     store = CheckpointStore(tmp_path / "cp")
-    store.put(
+    assert store.put(
         "key1",
         ChunkCheckpoint(
             "chunk-000", "h0", "bản dịch", score=9.5, path="fast", stored=True, calls=2
@@ -63,7 +63,18 @@ def test_put_get_roundtrip_preserves_fields(tmp_path):
     assert set(store.completed("key1")) == {"chunk-000"}
 
 
-def test_verification_failure_preserves_only_completed_checkpoints(mock_env, tmp_path):
+def test_put_reports_when_the_checkpoint_file_could_not_be_written(tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("blocked", encoding="utf-8")
+    store = CheckpointStore(blocker / "checkpoints")
+
+    assert store.put("key1", ChunkCheckpoint("chunk-000", "h0", "bản dịch")) is False
+    assert store.get("key1", "chunk-000", "h0") is None
+
+
+def test_verification_failure_preserves_only_completed_checkpoints(
+    mock_env, tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     from polyglot_lc.agents.verifier import VerificationError
@@ -83,6 +94,8 @@ def test_verification_failure_preserves_only_completed_checkpoints(mock_env, tmp
             raise VerificationError("verification unavailable")
         return {"translated": "Bản dịch đã kiểm định.", "chunk": chunk}
 
+    monkeypatch.setenv("LOG_JSONL", "1")
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path / "logs"))
     store = CheckpointStore(tmp_path / "cp")
     pipeline = TranslationPipeline(quiet=True)
     states = pipeline._run_chunks(
@@ -103,6 +116,41 @@ def test_verification_failure_preserves_only_completed_checkpoints(mock_env, tmp
     assert states[0]["translated"] and states[2]["translated"]
     assert states[1]["verify_unavailable"] is True
     assert set(store.completed("document")) == {"c0", "c2"}
+    checkpointed = _records_of(Path(pipeline.sink.path), "chunk_checkpoint")
+    assert [event["chunk_id"] for event in checkpointed] == ["c0", "c2"]
+
+
+def test_chunk_checkpoint_event_requires_a_successful_write(
+    mock_env, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from polyglot_lc.pipeline import TranslationPipeline
+    from polyglot_lc.segment.chunker import Chunk
+
+    monkeypatch.setenv("LOG_JSONL", "1")
+    monkeypatch.setenv("LOGS_DIR", str(tmp_path / "logs"))
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("blocked", encoding="utf-8")
+    store = CheckpointStore(blocker / "checkpoints")
+    chunk = Chunk(id="c0", text="Source.", token_count=2, section_path=[], index=0)
+
+    def invoke(state, **kwargs):
+        return {"translated": "Bản dịch.", "chunk": state["chunk"]}
+
+    pipeline = TranslationPipeline(quiet=True)
+    states = pipeline._run_chunks(
+        SimpleNamespace(invoke=invoke),
+        [chunk],
+        {},
+        SimpleNamespace(advance=lambda: None),
+        store=store,
+        doc_key="document",
+    )
+
+    assert states[0]["translated"] == "Bản dịch."
+    log = Path(pipeline.sink.path)
+    assert not log.exists() or _records_of(log, "chunk_checkpoint") == []
 
 
 def test_get_ignores_a_stale_chunk_hash(tmp_path):
@@ -129,6 +177,19 @@ def test_stats_sidecar_is_not_a_chunk_checkpoint(tmp_path):
     store.save_stats("key1", {"attempts": 2, "tokens": {"sent": 10}})
     assert store.load_stats("key1")["attempts"] == 2
     # stats.json lives beside the chunks but must never be read as one.
+    assert set(store.completed("key1")) == {"chunk-000"}
+
+
+def test_completion_sidecar_is_not_a_chunk_checkpoint(tmp_path):
+    store = CheckpointStore(tmp_path / "cp")
+    store.put("key1", ChunkCheckpoint("chunk-000", "h0", "x"))
+    verdict = {
+        "expected_chunks": 2,
+        "verified_chunks": 1,
+        "incomplete_chunks": [{"chunk": "chunk-001", "reason": "verification rejected"}],
+    }
+    store.save_completion("key1", verdict)
+    assert store.load_completion("key1") == verdict
     assert set(store.completed("key1")) == {"chunk-000"}
 
 
@@ -608,7 +669,11 @@ def test_quality_rejections_are_isolated_and_resume_only_missing_chunks(
     assert end["fatal_error"] == ""
     named = _records_of(Path(result.log_path), "checkpoint")[0]
     store = CheckpointStore(tmp_path / "checkpoints")
-    assert set(store.completed(named["doc_key"])) == {c.id for c in chunks} - rejected
+    accepted = {c.id for c in chunks} - rejected
+    assert set(store.completed(named["doc_key"])) == accepted
+    checkpointed = _records_of(Path(result.log_path), "chunk_checkpoint")
+    assert {event["chunk_id"] for event in checkpointed} == accepted
+    assert len(checkpointed) == len(accepted)
     snapshots = {
         file: file.read_bytes() for file in store.dir_for(named["doc_key"]).glob("chunk-*.json")
     }
@@ -624,6 +689,81 @@ def test_quality_rejections_are_isolated_and_resume_only_missing_chunks(
     assert all(file.read_bytes() == data for file, data in snapshots.items())
     assert "needs review" not in target.read_text(encoding="utf-8")
     assert _records_of(Path(resumed.log_path), "run_end")[-1]["status"] == "done"
+
+
+def test_resume_after_skill_change_reuses_only_verified_chunks(mock_env, tmp_path, monkeypatch):
+    from polyglot_lc.agents.context import extract_source
+    from polyglot_lc.agents.translator import TranslatorAgent
+    from polyglot_lc.skillopt.skill_store import SkillStore
+
+    monkeypatch.setenv("MAX_CONCURRENCY", "1")
+    monkeypatch.setenv("CHUNK_OVERLAP_TOKENS", "0")
+    monkeypatch.setenv("CONSISTENCY_CHECK", "0")
+    monkeypatch.setenv("SKILL_MIN_SAMPLES", "99")
+    monkeypatch.setenv("LOG_JSONL", "1")
+    clear_mock_replies()
+    path = _write(tmp_path, DOC + "\nA third paragraph to translate as well.\n")
+    chunks = _chunks_of(path)
+    assert len(chunks) >= 3
+    skill_store = SkillStore(tmp_path / "skills")
+    skill_store.save(instruction="ONE-SKILL", few_shot=[], rationale="first")
+    asked: list[str] = []
+    prompts: list[str] = []
+    marker = "ONE"
+
+    def translate(self, prompt, chunk_id=""):
+        asked.append(chunk_id)
+        prompts.append(str(prompt))
+        return marker + " " + extract_source(prompt)
+
+    monkeypatch.setattr(TranslatorAgent, "translate", translate)
+    first = _run(path, out=str(tmp_path / "first.md"), max_tokens=15)
+    old_key = first.doc_key
+    store = CheckpointStore(tmp_path / "checkpoints")
+    rejected = chunks[-1]
+    old_checkpoint = store.get(old_key, rejected.id, rejected.hash())
+    assert old_checkpoint is not None
+    old_checkpoint.translated = "REJECTED-OLD-TEXT"
+    store.put(old_key, old_checkpoint, bank=False)
+    verdict = store.load_completion(old_key)
+    verdict["incomplete_chunks"] = [{"chunk": rejected.id, "reason": "verification rejected"}]
+    store.save_completion(old_key, verdict)
+
+    skill_store.save(instruction="TWO-SKILL", few_shot=[], rationale="second")
+    asked.clear()
+    prompts.clear()
+    marker = "TWO"
+    resumed = _run(path, out=str(tmp_path / "resumed.md"), max_tokens=15, resume=True)
+
+    assert resumed.skill_id != first.skill_id
+    assert resumed.doc_key != old_key
+    assert resumed.resumed_chunks == len(chunks) - 1
+    assert resumed.reused_prior_skill == len(chunks) - 1
+    assert resumed.plan_reused is True
+    assert asked == [rejected.id]
+    assert prompts and all("TWO-SKILL" in prompt for prompt in prompts)
+    assert set(store.completed(resumed.doc_key)) == {chunk.id for chunk in chunks}
+    text = (tmp_path / "resumed.md").read_text(encoding="utf-8")
+    assert "REJECTED-OLD-TEXT" not in text
+    assert "TWO " + rejected.text in text
+    assert store.load_completion(resumed.doc_key)["incomplete_chunks"] == []
+
+
+def test_skill_fallback_does_not_cross_a_model_change(mock_env, tmp_path, monkeypatch):
+    from polyglot_lc.skillopt.skill_store import SkillStore
+
+    clear_mock_replies()
+    path = _write(tmp_path)
+    skill_store = SkillStore(tmp_path / "skills")
+    skill_store.save(instruction="first", few_shot=[], rationale="first")
+    _run(path, out=str(tmp_path / "first.md"))
+    skill_store.save(instruction="second", few_shot=[], rationale="second")
+    monkeypatch.setenv("TRANSLATOR_MODEL", "mock-other-model")
+
+    resumed = _run(path, out=str(tmp_path / "resumed.md"), resume=True, reuse_foreign=False)
+
+    assert resumed.resumed_chunks == 0
+    assert resumed.reused_prior_skill == 0
 
 
 def test_a_passing_verdict_with_praise_reasons_accepts_every_chunk(mock_env, tmp_path, monkeypatch):
@@ -760,7 +900,9 @@ def test_the_run_names_the_directory_its_chunks_are_written_to(mock_env, tmp_pat
     directory = Path(named[0]["path"])
     assert directory.is_dir() and named[0]["doc_key"] == directory.name
     written = {
-        item.stem for item in directory.glob("*.json") if item.name not in {"meta.json", "stats.json"}
+        item.stem
+        for item in directory.glob("*.json")
+        if item.name not in {"meta.json", "stats.json", "completion.json"}
     }
     assert written == {f"chunk-{index:03d}" for index in range(result.chunks)}
 
